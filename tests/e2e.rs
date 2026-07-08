@@ -107,6 +107,36 @@ async fn selector_exists_frame_layout() {
 }
 
 #[tokio::test]
+async fn uiobject_scroll_fling_spatial_paths() {
+    let d = dev().await;
+    d.press("home").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let obj = d.find(Selector::new().class_name("android.widget.FrameLayout"));
+
+    // Non-scrollable → returns false, but the RPC path must not error.
+    let _scrolled: bool = obj.scroll().forward(None).await.unwrap();
+    let _flung: bool = obj.fling().vert().forward().await.unwrap();
+
+    // Spatial neighbor query returns Ok(Option) without erroring.
+    let _neighbor = obj
+        .right(Selector::new().class_name("android.widget.TextView"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn uiobject_child_by_instance() {
+    let d = dev().await;
+    d.press("home").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The root FrameLayout always has at least one child; instance 0 resolves.
+    let parent = d.find(Selector::new().class_name("android.widget.FrameLayout"));
+    let child = parent.child_by_instance(0, Selector::new()).await.unwrap();
+    // The returned (raw) selector should resolve to an existing element.
+    assert!(child.exists().await.unwrap());
+}
+
+#[tokio::test]
 async fn press_home_then_current_app() {
     let d = dev().await;
     d.press("home").await.unwrap();

@@ -11,20 +11,56 @@ use crate::errors::{Error, Result};
 use crate::proto::SCROLL_STEPS;
 use crate::selector::Selector;
 
+/// A UiObject's selector: either a locally-built [`Selector`] or a raw selector
+/// value returned by the server (from `child_by_*`). Raw selectors cannot be
+/// further structurally narrowed (matching the Python `IndexError`).
+#[derive(Clone)]
+enum SelectorRef {
+    Built(Selector),
+    Raw(Value),
+}
+
+impl SelectorRef {
+    fn to_value(&self) -> Value {
+        match self {
+            SelectorRef::Built(s) => s.to_value(),
+            SelectorRef::Raw(v) => v.clone(),
+        }
+    }
+}
+
 /// A selector bound to a device. Cheap to clone.
 #[derive(Clone)]
 pub struct UiObject {
     device: Device,
-    selector: Selector,
+    selector: SelectorRef,
 }
 
 impl UiObject {
     pub(crate) fn new(device: Device, selector: Selector) -> Self {
-        Self { device, selector }
+        Self {
+            device,
+            selector: SelectorRef::Built(selector),
+        }
+    }
+
+    fn from_raw(device: Device, value: Value) -> Self {
+        Self {
+            device,
+            selector: SelectorRef::Raw(value),
+        }
     }
 
     fn sel(&self) -> Value {
         self.selector.to_value()
+    }
+
+    /// The built selector, if this object was not produced by `child_by_*`.
+    fn built(&self) -> Option<&Selector> {
+        match &self.selector {
+            SelectorRef::Built(s) => Some(s),
+            SelectorRef::Raw(_) => None,
+        }
     }
 
     async fn rpc(&self, method: &str, mut extra: Vec<Value>) -> Result<Value> {
@@ -67,8 +103,7 @@ impl UiObject {
             .get("visibleBounds")
             .or_else(|| info.get("bounds"))
             .ok_or_else(|| Error::UiObjectNotFound("no bounds in objInfo".into()))?;
-        let g = |k: &str| b.get(k).and_then(Value::as_i64).unwrap_or(0);
-        Ok((g("left"), g("top"), g("right"), g("bottom")))
+        Ok(bounds_of(b))
     }
 
     /// Center point, offset a fraction into the bounds (default 0.5, 0.5).
@@ -112,7 +147,7 @@ impl UiObject {
         if self.wait(exists, timeout).await? {
             Ok(())
         } else {
-            Err(Error::UiObjectNotFound(format!("{:?}", self.selector)))
+            Err(Error::UiObjectNotFound(format!("{:?}", self.sel())))
         }
     }
 
@@ -188,30 +223,163 @@ impl UiObject {
 
     // ---- tree navigation -----------------------------------------------------
 
-    /// Narrow to a child matching `sel` (`child`).
+    /// Narrow to a child matching `sel` (`child`). No-op on raw selectors.
     pub fn child(&self, sel: Selector) -> UiObject {
-        UiObject::new(self.device.clone(), self.selector.clone().child(sel))
+        match self.built() {
+            Some(s) => UiObject::new(self.device.clone(), s.clone().child(sel)),
+            None => self.clone(),
+        }
     }
 
-    /// Narrow to a sibling matching `sel` (`sibling`).
+    /// Narrow to a sibling matching `sel` (`sibling`). No-op on raw selectors.
     pub fn sibling(&self, sel: Selector) -> UiObject {
-        UiObject::new(self.device.clone(), self.selector.clone().sibling(sel))
+        match self.built() {
+            Some(s) => UiObject::new(self.device.clone(), s.clone().sibling(sel)),
+            None => self.clone(),
+        }
+    }
+
+    /// Find a child by exact text, searching within `child` (`childByText`).
+    /// `allow_scroll_search` enables scrolling to find it.
+    pub async fn child_by_text(
+        &self,
+        txt: &str,
+        child: Selector,
+        allow_scroll_search: Option<bool>,
+    ) -> Result<UiObject> {
+        let mut extra = vec![child.to_value(), json!(txt)];
+        if let Some(a) = allow_scroll_search {
+            extra.push(json!(a));
+        }
+        let v = self.rpc("childByText", extra).await?;
+        Ok(UiObject::from_raw(self.device.clone(), v))
+    }
+
+    /// Find a child by exact content-description (`childByDescription`).
+    pub async fn child_by_description(
+        &self,
+        txt: &str,
+        child: Selector,
+        allow_scroll_search: Option<bool>,
+    ) -> Result<UiObject> {
+        let mut extra = vec![child.to_value(), json!(txt)];
+        if let Some(a) = allow_scroll_search {
+            extra.push(json!(a));
+        }
+        let v = self.rpc("childByDescription", extra).await?;
+        Ok(UiObject::from_raw(self.device.clone(), v))
+    }
+
+    /// Find the `inst`-th child matching `child` (`childByInstance`).
+    pub async fn child_by_instance(&self, inst: i64, child: Selector) -> Result<UiObject> {
+        let v = self
+            .rpc("childByInstance", vec![child.to_value(), json!(inst)])
+            .await?;
+        Ok(UiObject::from_raw(self.device.clone(), v))
     }
 
     /// Select a specific instance by index (`__getitem__`). Negative indexes
-    /// count from the end (resolved via `count`).
+    /// count from the end (resolved via `count`). Requires a built selector.
     pub async fn get(&self, index: i64) -> Result<UiObject> {
+        let base = self
+            .built()
+            .ok_or_else(|| {
+                Error::UiObjectNotFound("index unsupported on child_by_* result".into())
+            })?
+            .clone();
         let idx = if index < 0 {
             self.count().await? + index
         } else {
             index
         };
-        let mut sel = self.selector.clone();
+        let mut sel = base;
         sel.update_instance(idx);
         Ok(UiObject::new(self.device.clone(), sel))
     }
 
-    // ---- scroll / fling ------------------------------------------------------
+    // ---- spatial neighbors ---------------------------------------------------
+
+    /// Nearest matching element to the right (`right`).
+    pub async fn right(&self, kwargs: Selector) -> Result<Option<UiObject>> {
+        self.view_beside(kwargs, |r1, r2| {
+            let (_, t, _, b) = intersect(r1, r2);
+            if t < b {
+                r2.0 - r1.2
+            } else {
+                -1
+            }
+        })
+        .await
+    }
+
+    /// Nearest matching element to the left (`left`).
+    pub async fn left(&self, kwargs: Selector) -> Result<Option<UiObject>> {
+        self.view_beside(kwargs, |r1, r2| {
+            let (_, t, _, b) = intersect(r1, r2);
+            if t < b {
+                r1.0 - r2.2
+            } else {
+                -1
+            }
+        })
+        .await
+    }
+
+    /// Nearest matching element above (`up`).
+    pub async fn up(&self, kwargs: Selector) -> Result<Option<UiObject>> {
+        self.view_beside(kwargs, |r1, r2| {
+            let (l, _, r, _) = intersect(r1, r2);
+            if l < r {
+                r1.1 - r2.3
+            } else {
+                -1
+            }
+        })
+        .await
+    }
+
+    /// Nearest matching element below (`down`).
+    pub async fn down(&self, kwargs: Selector) -> Result<Option<UiObject>> {
+        self.view_beside(kwargs, |r1, r2| {
+            let (l, _, r, _) = intersect(r1, r2);
+            if l < r {
+                r2.1 - r1.3
+            } else {
+                -1
+            }
+        })
+        .await
+    }
+
+    /// Shared logic for the spatial neighbor searches (`__view_beside`).
+    async fn view_beside<F>(&self, kwargs: Selector, dist_fn: F) -> Result<Option<UiObject>>
+    where
+        F: Fn(Rect, Rect) -> i64,
+    {
+        let self_rect = self.bounds().await?;
+        let candidates = UiObject::new(self.device.clone(), kwargs.clone())
+            .info_all()
+            .await?;
+        let mut min_dist = -1i64;
+        let mut found: Option<usize> = None;
+        for (index, info) in candidates.iter().enumerate() {
+            let Some(b) = info.get("bounds") else {
+                continue;
+            };
+            let dist = dist_fn(self_rect, bounds_of(b));
+            if dist >= 0 && (min_dist < 0 || dist < min_dist) {
+                min_dist = dist;
+                found = Some(index);
+            }
+        }
+        Ok(found.map(|index| {
+            let mut sel = kwargs.clone();
+            sel.update_instance(index as i64);
+            UiObject::new(self.device.clone(), sel)
+        }))
+    }
+
+    // ---- scroll / fling (direct) --------------------------------------------
 
     /// Scroll forward (`scrollForward`). `vertical` picks the axis.
     pub async fn scroll_forward(&self, vertical: bool, steps: Option<u32>) -> Result<bool> {
@@ -322,5 +490,120 @@ impl UiObject {
             .await?
             .as_bool()
             .unwrap_or(false))
+    }
+
+    // ---- scroll / fling (fluent builders) -----------------------------------
+
+    /// Fluent fling builder (`fling`): `obj.fling().horiz().to_end(500).await`.
+    pub fn fling(&self) -> Fling {
+        Fling {
+            obj: self.clone(),
+            vertical: true,
+        }
+    }
+
+    /// Fluent scroll builder (`scroll`): `obj.scroll().to_end(500).await`.
+    pub fn scroll(&self) -> Scroll {
+        Scroll {
+            obj: self.clone(),
+            vertical: true,
+        }
+    }
+}
+
+/// A rectangle `(left, top, right, bottom)`.
+type Rect = (i64, i64, i64, i64);
+
+/// Extract `(left, top, right, bottom)` from a bounds JSON object.
+fn bounds_of(b: &Value) -> Rect {
+    let g = |k: &str| b.get(k).and_then(Value::as_i64).unwrap_or(0);
+    (g("left"), g("top"), g("right"), g("bottom"))
+}
+
+/// Rectangle intersection (`utils.intersect`).
+fn intersect(r1: Rect, r2: Rect) -> Rect {
+    (
+        r1.0.max(r2.0),
+        r1.1.max(r2.1),
+        r1.2.min(r2.2),
+        r1.3.min(r2.3),
+    )
+}
+
+/// Fluent fling builder (`_Fling`).
+pub struct Fling {
+    obj: UiObject,
+    vertical: bool,
+}
+
+impl Fling {
+    /// Fling horizontally.
+    pub fn horiz(mut self) -> Self {
+        self.vertical = false;
+        self
+    }
+    /// Fling vertically (default).
+    pub fn vert(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+    /// Fling forward.
+    pub async fn forward(&self) -> Result<bool> {
+        self.obj.fling_forward(self.vertical).await
+    }
+    /// Fling backward.
+    pub async fn backward(&self) -> Result<bool> {
+        self.obj.fling_backward(self.vertical).await
+    }
+    /// Fling to the beginning.
+    pub async fn to_beginning(&self, max_swipes: u32) -> Result<bool> {
+        self.obj.fling_to_beginning(self.vertical, max_swipes).await
+    }
+    /// Fling to the end.
+    pub async fn to_end(&self, max_swipes: u32) -> Result<bool> {
+        self.obj.fling_to_end(self.vertical, max_swipes).await
+    }
+}
+
+/// Fluent scroll builder (`_Scroll`).
+pub struct Scroll {
+    obj: UiObject,
+    vertical: bool,
+}
+
+impl Scroll {
+    /// Scroll horizontally.
+    pub fn horiz(mut self) -> Self {
+        self.vertical = false;
+        self
+    }
+    /// Scroll vertically (default).
+    pub fn vert(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+    /// Scroll forward.
+    pub async fn forward(&self, steps: Option<u32>) -> Result<bool> {
+        self.obj.scroll_forward(self.vertical, steps).await
+    }
+    /// Scroll backward.
+    pub async fn backward(&self, steps: Option<u32>) -> Result<bool> {
+        self.obj.scroll_backward(self.vertical, steps).await
+    }
+    /// Scroll to the beginning.
+    pub async fn to_beginning(&self, max_swipes: u32, steps: Option<u32>) -> Result<bool> {
+        self.obj
+            .scroll_to_beginning(self.vertical, max_swipes, steps)
+            .await
+    }
+    /// Scroll to the end.
+    pub async fn to_end(&self, max_swipes: u32, steps: Option<u32>) -> Result<bool> {
+        self.obj
+            .scroll_to_end(self.vertical, max_swipes, steps)
+            .await
+    }
+    /// Scroll until `target` is visible.
+    pub async fn to(&self, target: Selector) -> Result<bool> {
+        self.obj.scroll_to(target, self.vertical).await
     }
 }
