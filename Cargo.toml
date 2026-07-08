@@ -1,16 +1,23 @@
 [package]
-name = "uiautomator2"
+name = "uiautomator2-rs"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Async Rust client for uiautomator2 Android UI automation. Port of uiautomator2-python."
 license = "MIT"
 repository = "https://github.com/fllaa/uiautomator2-rs"
+homepage = "https://github.com/fllaa/uiautomator2-rs"
+documentation = "https://docs.rs/uiautomator2-rs"
 readme = "README.md"
 authors = ["fllaa <fallahandyprakasa26@gmail.com>"]
 keywords = ["android", "uiautomator", "automation", "adb", "testing"]
 categories = ["api-bindings", "development-tools"]
 exclude = ["/.github", "/target"]
+
+# Publish package as `uiautomator2-rs`, keep the import path `uiautomator2`
+# (`use uiautomator2::...`).
+[lib]
+name = "uiautomator2"
 
 [features]
 # Feature set grows as milestones land (M5 image/screenrecord/ext still opt-in during dev).
@@ -23,7 +30,7 @@ ext = []
 e2e = []
 
 [dependencies]
-adbutils = { path = "../adbutils-rust", package = "adbutils-rs", default-features = false, features = ["image", "apk", "screenrecord"] }
+adbutils = { version = "0.1", path = "../adbutils-rust", package = "adbutils-rs", default-features = false, features = ["image", "apk", "screenrecord"] }
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros", "sync", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
