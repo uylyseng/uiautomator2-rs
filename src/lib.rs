@@ -29,6 +29,8 @@ pub mod xpath;
 
 pub use device::{connect_usb, Device};
 pub use errors::{Error, Result};
+#[cfg(feature = "input")]
+pub use input::EditorAction;
 pub use proto::{Direction, DEFAULT_SERVER_PORT};
 pub use selector::Selector;
 pub use server::Server;

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::device::Device;
 use crate::errors::{Error, Result};
-use crate::proto::SCROLL_STEPS;
+use crate::proto::{Direction, SCROLL_STEPS};
 use crate::selector::Selector;
 
 /// A UiObject's selector: either a locally-built [`Selector`] or a raw selector
@@ -508,6 +508,101 @@ impl UiObject {
             obj: self.clone(),
             vertical: true,
         }
+    }
+
+    // ---- gestures ------------------------------------------------------------
+
+    /// Pinch in (zoom out) toward the element center by `percent` (`pinch_in`).
+    pub async fn pinch_in(&self, percent: i64, steps: i64) -> Result<bool> {
+        Ok(self
+            .rpc("pinchIn", vec![json!(percent), json!(steps)])
+            .await?
+            .as_bool()
+            .unwrap_or(false))
+    }
+
+    /// Pinch out (zoom in) from the element center by `percent` (`pinch_out`).
+    pub async fn pinch_out(&self, percent: i64, steps: i64) -> Result<bool> {
+        Ok(self
+            .rpc("pinchOut", vec![json!(percent), json!(steps)])
+            .await?
+            .as_bool()
+            .unwrap_or(false))
+    }
+
+    /// Two-finger gesture from two start points to two end points (`gesture`).
+    /// Coords `< 1.0` are treated as screen fractions.
+    pub async fn gesture(
+        &self,
+        start1: (f64, f64),
+        start2: (f64, f64),
+        end1: (f64, f64),
+        end2: (f64, f64),
+        steps: i64,
+    ) -> Result<()> {
+        let (s1x, s1y) = self.device.abs_pos(start1.0, start1.1).await?;
+        let (s2x, s2y) = self.device.abs_pos(start2.0, start2.1).await?;
+        let (e1x, e1y) = self.device.abs_pos(end1.0, end1.1).await?;
+        let (e2x, e2y) = self.device.abs_pos(end2.0, end2.1).await?;
+        self.rpc(
+            "gesture",
+            vec![
+                json!({"x": s1x, "y": s1y}),
+                json!({"x": s2x, "y": s2y}),
+                json!({"x": e1x, "y": e1y}),
+                json!({"x": e2x, "y": e2y}),
+                json!(steps),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Swipe from the element center toward one of its edges (`swipe`).
+    /// `steps` defaults to 10 (~5ms each).
+    pub async fn swipe_direction(&self, direction: Direction, steps: Option<u32>) -> Result<()> {
+        self.must_wait(true, None).await?;
+        let (lx, ly, rx, ry) = self.bounds().await?;
+        let cx = (lx + rx) / 2;
+        let cy = (ly + ry) / 2;
+        // Device::swipe derives steps from duration as `duration * 200`.
+        let duration = Some(steps.unwrap_or(10) as f64 / 200.0);
+        let (tx, ty) = match direction {
+            Direction::Up => (cx, ly),
+            Direction::Down => (cx, ry - 1),
+            Direction::Left => (lx, cy),
+            Direction::Right => (rx - 1, cy),
+        };
+        self.device
+            .swipe(cx as f64, cy as f64, tx as f64, ty as f64, duration)
+            .await
+    }
+
+    /// Screenshot cropped to the element's bounds (`screenshot`).
+    pub async fn screenshot(&self) -> Result<image::RgbImage> {
+        let (lx, ly, rx, ry) = self.bounds().await?;
+        let full = self.device.screenshot().await?;
+        let x = lx.max(0) as u32;
+        let y = ly.max(0) as u32;
+        let w = (rx - lx).max(0) as u32;
+        let h = (ry - ly).max(0) as u32;
+        Ok(image::imageops::crop_imm(&full, x, y, w, h).to_image())
+    }
+
+    /// Click repeatedly (up to `maxretry` times) until the element is gone
+    /// (`click_gone`). Returns whether it disappeared.
+    pub async fn click_gone(&self, maxretry: u32, interval: f64) -> Result<bool> {
+        self.click_exists(None).await?;
+        let mut retry = maxretry;
+        while retry > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+            if !self.exists().await? {
+                return Ok(true);
+            }
+            self.click_exists(None).await?;
+            retry -= 1;
+        }
+        Ok(false)
     }
 }
 

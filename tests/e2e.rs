@@ -251,6 +251,120 @@ async fn perf_memory_and_device_info() {
     assert!(!info.model.is_empty(), "device model empty");
 }
 
+// ---- 0.1.2: parity gaps ----
+
+#[tokio::test]
+async fn orientation_getter_returns_known_value() {
+    let d = dev().await;
+    let o = d.orientation().await.unwrap();
+    assert!(
+        ["natural", "left", "right", "upsidedown"].contains(&o.as_str()),
+        "unexpected orientation: {o}"
+    );
+}
+
+#[tokio::test]
+async fn toast_make_then_last_roundtrip() {
+    let d = dev().await;
+    // getLastToast / clearLastToast are supported by u2.jar 0.4.0; makeToast is
+    // not on every build (some return -32601 method not found). Exercise the
+    // getter/clear path always, and the make→last roundtrip when available.
+    d.clear_toast().await.unwrap();
+    match d.make_toast("u2rs-toast-probe", 2.0).await {
+        Ok(()) => {
+            let mut got = None;
+            for _ in 0..10 {
+                if let Some(t) = d.last_toast().await.unwrap() {
+                    got = Some(t);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            assert_eq!(got.as_deref(), Some("u2rs-toast-probe"));
+        }
+        Err(e) if e.to_string().contains("method not found") => {
+            // Server lacks makeToast — just confirm the getter path is healthy.
+            let _ = d.last_toast().await.unwrap();
+        }
+        Err(e) => panic!("unexpected make_toast error: {e}"),
+    }
+}
+
+#[tokio::test]
+async fn last_traversed_text_no_error() {
+    let d = dev().await;
+    // May be null/empty; the RPC path must not error.
+    let _ = d.last_traversed_text().await.unwrap();
+    d.clear_traversed_text().await.unwrap();
+}
+
+#[tokio::test]
+async fn app_list_running_non_empty() {
+    let d = dev().await;
+    let running = d.app_list_running().await.unwrap();
+    assert!(!running.is_empty(), "expected some running apps");
+    // Every entry should look like a package name.
+    assert!(running.iter().all(|p| p.contains('.')));
+}
+
+#[tokio::test]
+async fn touch_and_long_press_no_error() {
+    let d = dev().await;
+    d.press("home").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A down/up in the middle of the screen must not error.
+    d.touch_down(0.5, 0.5).await.unwrap();
+    d.touch_up(0.5, 0.5).await.unwrap();
+    d.long_press("home").await.unwrap();
+}
+
+#[tokio::test]
+async fn implicitly_wait_get_set() {
+    let d = dev().await;
+    let before = d.implicitly_wait(None);
+    assert_eq!(d.implicitly_wait(Some(7.5)), 7.5);
+    assert_eq!(d.wait_timeout(), 7.5);
+    // Zero only reads.
+    assert_eq!(d.implicitly_wait(Some(0.0)), 7.5);
+    d.set_wait_timeout(before);
+}
+
+#[tokio::test]
+async fn uiobject_screenshot_crops_to_bounds() {
+    let d = dev().await;
+    let obj = d.find(Selector::new().class_name("android.widget.FrameLayout"));
+    obj.must_wait(true, Some(5.0)).await.unwrap();
+    let (lx, ly, rx, ry) = obj.bounds().await.unwrap();
+    let img = obj.screenshot().await.unwrap();
+    assert_eq!(img.width(), (rx - lx).max(0) as u32);
+    assert_eq!(img.height(), (ry - ly).max(0) as u32);
+}
+
+#[tokio::test]
+async fn uiobject_pinch_and_swipe_no_error() {
+    let d = dev().await;
+    d.press("home").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let obj = d.find(Selector::new().class_name("android.widget.FrameLayout"));
+    // Non-interactive containers just return false / no-op, but must not error.
+    let _ = obj.pinch_in(80, 30).await.unwrap();
+    obj.swipe_direction(Direction::Up, Some(10)).await.unwrap();
+}
+
+#[cfg(feature = "input")]
+#[tokio::test]
+async fn send_action_search_gated_on_ime() {
+    use uiautomator2::EditorAction;
+    let d = dev().await;
+    let original = d.current_ime().await.unwrap();
+    // On MIUI the default-IME switch may be blocked; accept that like the
+    // ime_install test and only assert the call path is exercised.
+    let _ = d.send_action(EditorAction::Search).await;
+    if !original.is_empty() && original != "null" {
+        let _ = d.adb().shell(["ime", "set", &original]).await;
+    }
+}
+
 #[cfg(feature = "input")]
 #[tokio::test]
 async fn ime_install_and_enable_then_restore() {

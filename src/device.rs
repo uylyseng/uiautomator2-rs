@@ -3,7 +3,7 @@
 //! `adb_device` (the `adbutils` handle), and `shell`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adbutils::AdbDevice;
 use image::RgbImage;
@@ -15,6 +15,9 @@ use crate::selector::Selector;
 use crate::server::Server;
 use crate::settings::Settings;
 use crate::uiobject::UiObject;
+
+/// Our own on-device helper packages, never touched by bulk app operations.
+const OUR_APPS: [&str; 2] = ["com.github.uiautomator", "com.github.uiautomator.test"];
 
 /// A connected device with the uiautomator2 server running.
 #[derive(Clone)]
@@ -100,7 +103,7 @@ impl Device {
 
     /// Convert possibly-fractional coords to absolute pixels (`pos_rel2abs`):
     /// any value `< 1.0` is treated as a fraction of the screen.
-    async fn abs_pos(&self, x: f64, y: f64) -> Result<(i64, i64)> {
+    pub(crate) async fn abs_pos(&self, x: f64, y: f64) -> Result<(i64, i64)> {
         let (mut ax, mut ay) = (x, y);
         if x < 1.0 || y < 1.0 {
             let (w, h) = self.window_size().await?;
@@ -199,6 +202,47 @@ impl Device {
         Ok(())
     }
 
+    /// Inject a low-level touch DOWN at (x, y) (`touch.down`).
+    pub async fn touch_down(&self, x: f64, y: f64) -> Result<()> {
+        self.inject_touch(0, x, y).await
+    }
+
+    /// Inject a low-level touch MOVE to (x, y) (`touch.move`).
+    pub async fn touch_move(&self, x: f64, y: f64) -> Result<()> {
+        self.inject_touch(2, x, y).await
+    }
+
+    /// Inject a low-level touch UP at (x, y) (`touch.up`).
+    pub async fn touch_up(&self, x: f64, y: f64) -> Result<()> {
+        self.inject_touch(1, x, y).await
+    }
+
+    /// `injectInputEvent(action, x, y, 0)` — DOWN=0, UP=1, MOVE=2.
+    async fn inject_touch(&self, action: i64, x: f64, y: f64) -> Result<()> {
+        let (ax, ay) = self.abs_pos(x, y).await?;
+        self.jsonrpc("injectInputEvent", json!([action, ax, ay, 0]))
+            .await?;
+        Ok(())
+    }
+
+    /// Long-press a named key via `input keyevent --longpress` (`long_press`).
+    pub async fn long_press(&self, key: &str) -> Result<()> {
+        let up = key.to_uppercase();
+        self.adb()
+            .shell(["input", "keyevent", "--longpress", up.as_str()])
+            .await?;
+        Ok(())
+    }
+
+    /// Long-press a key code (`long_press`, int form).
+    pub async fn long_press_code(&self, key_code: i64) -> Result<()> {
+        let code = key_code.to_string();
+        self.adb()
+            .shell(["input", "keyevent", "--longpress", code.as_str()])
+            .await?;
+        Ok(())
+    }
+
     // ---- screen --------------------------------------------------------------
 
     /// Screenshot (`takeScreenshot`, base64 JPEG), falling back to adb screencap.
@@ -258,6 +302,59 @@ impl Device {
     /// (`setOrientation`).
     pub async fn set_orientation(&self, orientation: &str) -> Result<()> {
         self.jsonrpc("setOrientation", json!([orientation])).await?;
+        Ok(())
+    }
+
+    /// Current orientation (`orientation` getter), derived from
+    /// `displayRotation`: `"natural"`/`"left"`/`"right"`/`"upsidedown"`.
+    pub async fn orientation(&self) -> Result<String> {
+        let info = self.info().await?;
+        let rot = info
+            .get("displayRotation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        Ok(match rot {
+            1 => "left",
+            2 => "upsidedown",
+            3 => "right",
+            _ => "natural",
+        }
+        .to_string())
+    }
+
+    // ---- toast / traversed text ---------------------------------------------
+
+    /// The last toast message shown, if still cached (`last_toast`).
+    pub async fn last_toast(&self) -> Result<Option<String>> {
+        let v = self.jsonrpc("getLastToast", json!([])).await?;
+        Ok(v.as_str().map(str::to_string))
+    }
+
+    /// Clear the cached last toast (`clear_toast`).
+    pub async fn clear_toast(&self) -> Result<()> {
+        self.jsonrpc("clearLastToast", json!([])).await?;
+        Ok(())
+    }
+
+    /// Show a toast for `duration` seconds (`make_toast` / `toast.show`).
+    ///
+    /// Depends on server support: some `u2.jar` builds do not implement
+    /// `makeToast` and return an RPC "method not found" error.
+    pub async fn make_toast(&self, text: &str, duration: f64) -> Result<()> {
+        self.jsonrpc("makeToast", json!([text, (duration * 1000.0) as i64]))
+            .await?;
+        Ok(())
+    }
+
+    /// Last accessibility-traversed text (`last_traversed_text`).
+    pub async fn last_traversed_text(&self) -> Result<Option<String>> {
+        let v = self.jsonrpc("getLastTraversedText", json!([])).await?;
+        Ok(v.as_str().map(str::to_string))
+    }
+
+    /// Clear the last traversed text (`clear_traversed_text`).
+    pub async fn clear_traversed_text(&self) -> Result<()> {
+        self.jsonrpc("clearLastTraversedText", json!([])).await?;
         Ok(())
     }
 
@@ -330,6 +427,156 @@ impl Device {
     /// List installed packages (`app_list`).
     pub async fn app_list(&self, filters: &[&str]) -> Result<Vec<String>> {
         Ok(self.adb().list_packages(filters).await?)
+    }
+
+    /// Package names of currently-running apps (`app_list_running`):
+    /// installed packages intersected with process names from `ps`.
+    pub async fn app_list_running(&self) -> Result<Vec<String>> {
+        use std::collections::HashSet;
+        let out = self.adb().shell(["pm", "list", "packages"]).await?;
+        let packages: HashSet<&str> = out
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:"))
+            .collect();
+        let ps = self.compat_shell_ps().await?;
+        let procs: HashSet<&str> = ps.lines().filter_map(|l| l.split_whitespace().last()).collect();
+        Ok(packages
+            .intersection(&procs)
+            .map(|s| s.to_string())
+            .collect())
+    }
+
+    /// Wait until an app is launched, returning its pid (0 on timeout)
+    /// (`app_wait`). `front=true` waits until it is the foreground app.
+    pub async fn app_wait(&self, package_name: &str, timeout: f64, front: bool) -> Result<i64> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            let hit = if front {
+                self.app_current()
+                    .await
+                    .map(|c| c.package == package_name)
+                    .unwrap_or(false)
+            } else {
+                self.app_list_running()
+                    .await?
+                    .iter()
+                    .any(|p| p == package_name)
+            };
+            if hit {
+                if let Some(pid) = self.pidof_app(package_name).await? {
+                    return Ok(pid);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(0);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Uninstall an app, returning whether it succeeded (`app_uninstall`).
+    pub async fn app_uninstall(&self, package_name: &str) -> Result<bool> {
+        let out = self.adb().shell(["pm", "uninstall", package_name]).await?;
+        Ok(out.contains("Success"))
+    }
+
+    /// Uninstall all third-party apps except `excludes` (`app_uninstall_all`).
+    /// Returns the packages that were targeted.
+    pub async fn app_uninstall_all(&self, excludes: &[&str]) -> Result<Vec<String>> {
+        let out = self.adb().shell(["pm", "list", "packages", "-3"]).await?;
+        let pkgs: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:"))
+            .filter(|p| !OUR_APPS.contains(p) && !excludes.contains(p))
+            .map(|p| p.to_string())
+            .collect();
+        for p in &pkgs {
+            let _ = self.app_uninstall(p).await;
+        }
+        Ok(pkgs)
+    }
+
+    /// Stop all third-party apps except `excludes` (`app_stop_all`).
+    /// Returns the packages that were stopped.
+    pub async fn app_stop_all(&self, excludes: &[&str]) -> Result<Vec<String>> {
+        let kill: Vec<String> = self
+            .app_list_running()
+            .await?
+            .into_iter()
+            .filter(|p| !OUR_APPS.contains(&p.as_str()) && !excludes.contains(&p.as_str()))
+            .collect();
+        for p in &kill {
+            let _ = self.app_stop(p).await;
+        }
+        Ok(kill)
+    }
+
+    /// Poll until the foreground activity matches (`wait_activity`).
+    pub async fn wait_activity(&self, activity: &str, timeout: f64) -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            if let Ok(cur) = self.app_current().await {
+                if cur.activity == activity {
+                    return Ok(true);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// `ps -A` output (falling back to `ps` on devices lacking `-A`),
+    /// CRLF-normalized (`_compat_shell_ps`).
+    async fn compat_shell_ps(&self) -> Result<String> {
+        let out = self.adb().shell(["ps", "-A"]).await?;
+        let out = if out.trim().lines().count() <= 1 {
+            self.adb().shell(["ps"]).await?
+        } else {
+            out
+        };
+        Ok(out.trim().replace("\r\n", "\n"))
+    }
+
+    /// The pid of a running package, if any (`_pidof_app`).
+    async fn pidof_app(&self, package_name: &str) -> Result<Option<i64>> {
+        let out = self.compat_shell_ps().await?;
+        for line in out.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 9 {
+                continue;
+            }
+            if *fields.last().unwrap() == package_name {
+                return Ok(fields[1].parse::<i64>().ok());
+            }
+        }
+        Ok(None)
+    }
+
+    // ---- misc ----------------------------------------------------------------
+
+    /// Get, and optionally set, the default element wait timeout in seconds
+    /// (`implicitly_wait`). A zero/omitted value only reads.
+    pub fn implicitly_wait(&self, seconds: Option<f64>) -> f64 {
+        if let Some(s) = seconds.filter(|v| *v != 0.0) {
+            self.settings.lock().unwrap().wait_timeout = s;
+        }
+        self.settings.lock().unwrap().wait_timeout
+    }
+
+    /// Unlock the screen (`unlock`): if off, power on and swipe diagonally.
+    pub async fn unlock(&self) -> Result<()> {
+        let info = self.info().await?;
+        let on = info
+            .get("screenOn")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !on {
+            self.adb().shell(["input", "keyevent", "POWER"]).await?;
+            self.swipe(0.1, 0.9, 0.9, 0.1, None).await?;
+        }
+        Ok(())
     }
 
     // ---- selector entry point ------------------------------------------------

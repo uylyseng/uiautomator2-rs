@@ -20,6 +20,46 @@ const IME_ID: &str = "com.github.uiautomator/.AdbKeyboard";
 const ACTION_INPUT: &str = "ADB_KEYBOARD_INPUT_TEXT";
 const ACTION_CLEAR: &str = "ADB_KEYBOARD_CLEAR_TEXT";
 const ACTION_HIDE: &str = "ADB_KEYBOARD_HIDE";
+const ACTION_EDITOR_CODE: &str = "ADB_KEYBOARD_EDITOR_CODE";
+const ACTION_SMART_ENTER: &str = "ADB_KEYBOARD_SMART_ENTER";
+
+/// An IME editor action for [`Device::send_action`] (`send_action`).
+/// Named variants map to their `EditorInfo` IME action codes.
+#[derive(Debug, Clone, Copy)]
+pub enum EditorAction {
+    /// `IME_ACTION_GO` (2).
+    Go,
+    /// `IME_ACTION_SEARCH` (3).
+    Search,
+    /// `IME_ACTION_SEND` (4).
+    Send,
+    /// `IME_ACTION_NEXT` (5).
+    Next,
+    /// `IME_ACTION_DONE` (6).
+    Done,
+    /// `IME_ACTION_PREVIOUS` (7).
+    Previous,
+    /// A raw editor action code.
+    Code(i64),
+    /// Let the keyboard pick a sensible default (`ADB_KEYBOARD_SMART_ENTER`).
+    SmartEnter,
+}
+
+impl EditorAction {
+    /// The numeric editor code, or `None` for [`SmartEnter`](Self::SmartEnter).
+    fn code(self) -> Option<i64> {
+        match self {
+            EditorAction::Go => Some(2),
+            EditorAction::Search => Some(3),
+            EditorAction::Send => Some(4),
+            EditorAction::Next => Some(5),
+            EditorAction::Done => Some(6),
+            EditorAction::Previous => Some(7),
+            EditorAction::Code(c) => Some(c),
+            EditorAction::SmartEnter => None,
+        }
+    }
+}
 
 impl Device {
     /// Enable (or disable) the AdbKeyboard IME, installing it if needed
@@ -142,6 +182,22 @@ impl Device {
     /// Hide the soft keyboard (`hide_keyboard`).
     pub async fn hide_keyboard(&self) -> Result<()> {
         self.broadcast(ACTION_HIDE, &[]).await?;
+        Ok(())
+    }
+
+    /// Trigger an IME editor action such as search/go/done (`send_action`).
+    /// Ensures the AdbKeyboard is active first.
+    pub async fn send_action(&self, action: EditorAction) -> Result<()> {
+        self.set_input_ime(true).await?;
+        match action.code() {
+            Some(code) => {
+                self.broadcast(ACTION_EDITOR_CODE, &[("code", &code.to_string())])
+                    .await?;
+            }
+            None => {
+                self.broadcast(ACTION_SMART_ENTER, &[]).await?;
+            }
+        }
         Ok(())
     }
 }
