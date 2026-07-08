@@ -1,0 +1,9 @@
+# Rust build output
+/target
+
+# Editor / OS cruft
+*.swp
+.DS_Store
+
+# NOTE: assets/u2.jar and assets/app-uiautomator.apk ARE committed — they are
+# embedded via include_bytes! and must ship in the published crate.

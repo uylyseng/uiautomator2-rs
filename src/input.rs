@@ -1,0 +1,147 @@
+//! IME text input via the AdbKeyboard. Port of `uiautomator2/_input.py`.
+//!
+//! Installs a custom keyboard APK and drives it with `am broadcast` intents,
+//! base64-encoding text so arbitrary Unicode goes through reliably.
+
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use regex::Regex;
+
+use crate::device::Device;
+use crate::errors::{Error, Result};
+use crate::selector::Selector;
+
+/// The bundled keyboard APK (v2.4.0).
+static IME_APK: &[u8] = include_bytes!("../assets/app-uiautomator.apk");
+
+const IME_ID: &str = "com.github.uiautomator/.AdbKeyboard";
+const ACTION_INPUT: &str = "ADB_KEYBOARD_INPUT_TEXT";
+const ACTION_CLEAR: &str = "ADB_KEYBOARD_CLEAR_TEXT";
+const ACTION_HIDE: &str = "ADB_KEYBOARD_HIDE";
+
+impl Device {
+    /// Enable (or disable) the AdbKeyboard IME, installing it if needed
+    /// (`set_input_ime`).
+    pub async fn set_input_ime(&self, enable: bool) -> Result<()> {
+        if !enable {
+            // Restore the previous default is out of scope; just disable ours.
+            self.adb().shell(["ime", "disable", IME_ID]).await?;
+            return Ok(());
+        }
+        let list = self.adb().shell(["ime", "list", "-s", "-a"]).await?;
+        if !list.contains(IME_ID) {
+            self.setup_ime().await?;
+        }
+        self.adb().shell(["ime", "enable", IME_ID]).await?;
+        self.adb().shell(["ime", "set", IME_ID]).await?;
+        self.adb()
+            .shell(["settings", "put", "secure", "default_input_method", IME_ID])
+            .await?;
+        self.wait_ime_ready().await
+    }
+
+    async fn setup_ime(&self) -> Result<()> {
+        // Write the embedded APK to a temp file and install it.
+        let mut path = std::env::temp_dir();
+        path.push(format!("u2-adbkeyboard-{}.apk", std::process::id()));
+        tokio::fs::write(&path, IME_APK).await?;
+        let res = self
+            .adb()
+            .install(&path.to_string_lossy(), true, true, &["-r", "-t"])
+            .await;
+        let _ = tokio::fs::remove_file(&path).await;
+        res?;
+        Ok(())
+    }
+
+    async fn wait_ime_ready(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cur = self.current_ime().await?;
+            if cur == IME_ID {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::InputIme(format!("IME not ready, current={cur}")));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The current default IME id (`current_ime`).
+    pub async fn current_ime(&self) -> Result<String> {
+        Ok(self
+            .adb()
+            .shell(["settings", "get", "secure", "default_input_method"])
+            .await?
+            .trim()
+            .to_string())
+    }
+
+    /// Send `am broadcast -a <action>` with the given string extras, asserting
+    /// the broadcast succeeded (`result=-1`). Mirrors `_must_broadcast`.
+    async fn broadcast(&self, action: &str, extras: &[(&str, &str)]) -> Result<String> {
+        static RESULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"result=(-?\d+)").unwrap());
+        static DATA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data="([^"]*)""#).unwrap());
+
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut cmd: Vec<String> =
+                vec!["am".into(), "broadcast".into(), "-a".into(), action.into()];
+            for (k, v) in extras {
+                cmd.push("--es".into());
+                cmd.push((*k).into());
+                cmd.push((*v).into());
+            }
+            let out = self.adb().shell(cmd).await?;
+            let code = RESULT
+                .captures(&out)
+                .and_then(|c| c[1].parse::<i64>().ok())
+                .unwrap_or(0);
+            if code == -1 {
+                let data = DATA
+                    .captures(&out)
+                    .map(|c| c[1].to_string())
+                    .unwrap_or_default();
+                return Ok(data);
+            }
+            if attempt >= 3 {
+                return Err(Error::AdbBroadcast(format!("{action} failed: {out}")));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Type `text` via the IME (`send_keys`). Base64-encodes the text, then hides
+    /// the keyboard. Falls back to the JSON-RPC `setText` on a focused field.
+    pub async fn ime_send_keys(&self, text: &str) -> Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        match self.broadcast(ACTION_INPUT, &[("text", &b64)]).await {
+            Ok(_) => {
+                let _ = self.broadcast(ACTION_HIDE, &[]).await;
+                Ok(())
+            }
+            Err(_) => {
+                // Fallback: set text on the focused element via JSON-RPC.
+                self.find(Selector::new().focused(true))
+                    .set_text(text)
+                    .await
+            }
+        }
+    }
+
+    /// Clear the focused field via the IME (`clear_text`).
+    pub async fn ime_clear_text(&self) -> Result<()> {
+        self.broadcast(ACTION_CLEAR, &[]).await?;
+        Ok(())
+    }
+
+    /// Hide the soft keyboard (`hide_keyboard`).
+    pub async fn hide_keyboard(&self) -> Result<()> {
+        self.broadcast(ACTION_HIDE, &[]).await?;
+        Ok(())
+    }
+}
