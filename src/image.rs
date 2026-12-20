@@ -24,7 +24,11 @@ pub struct Match {
 
 /// Locate `template` within `screen` via normalized cross-correlation.
 pub fn match_in(screen: &RgbImage, template: &RgbImage) -> Option<Match> {
-    if template.width() > screen.width() || template.height() > screen.height() {
+    if template.width() == 0
+        || template.height() == 0
+        || template.width() > screen.width()
+        || template.height() > screen.height()
+    {
         return None;
     }
     let s: GrayImage = image::DynamicImage::ImageRgb8(screen.clone()).to_luma8();
@@ -140,6 +144,13 @@ mod tests {
     fn template_larger_than_screen_is_none() {
         let screen = RgbImage::from_pixel(10, 10, Rgb([0, 0, 0]));
         let template = RgbImage::from_pixel(20, 20, Rgb([0, 0, 0]));
+        assert!(match_in(&screen, &template).is_none());
+    }
+
+    #[test]
+    fn empty_template_is_none() {
+        let screen = RgbImage::from_pixel(10, 10, Rgb([0, 0, 0]));
+        let template = RgbImage::new(0, 0);
         assert!(match_in(&screen, &template).is_none());
     }
 }

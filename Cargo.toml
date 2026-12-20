@@ -30,7 +30,7 @@ ext = []
 e2e = []
 
 [dependencies]
-adbutils = { version = "0.1", path = "../adbutils-rust", package = "adbutils-rs", default-features = false, features = ["image", "apk", "screenrecord"] }
+adbutils = { version = "0.1", package = "adbutils-rs", default-features = false, features = ["image", "apk", "screenrecord"] }
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros", "sync", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -71,7 +71,12 @@ impl HtmlReport {
         html.push_str("<style>body{font-family:sans-serif}li{margin:8px 0}img{max-width:320px;border:1px solid #ccc}</style>");
         html.push_str("<h1>Steps</h1><ol>");
         for s in &self.steps {
-            html.push_str(&format!("<li>{} @ ({}, {})", s.action, s.x, s.y));
+            html.push_str(&format!(
+                "<li>{} @ ({}, {})",
+                escape_html(&s.action),
+                s.x,
+                s.y
+            ));
             if let Some(img) = &s.image {
                 html.push_str(&format!("<br><img src=\"{img}\">"));
             }
@@ -82,6 +87,14 @@ impl HtmlReport {
         std::fs::write(&index, html)?;
         Ok(index)
     }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Draw a simple red crosshair at (x, y) (`mark_point`).
@@ -102,5 +115,18 @@ fn mark_point(img: &mut image::RgbImage, x: i64, y: i64) {
 impl HtmlReport {
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_html;
+
+    #[test]
+    fn escapes_html_text() {
+        assert_eq!(
+            escape_html("<script>alert('x')</script> & \"text\""),
+            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;text&quot;"
+        );
     }
 }

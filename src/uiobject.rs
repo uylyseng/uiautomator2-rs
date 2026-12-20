@@ -582,10 +582,14 @@ impl UiObject {
     pub async fn screenshot(&self) -> Result<image::RgbImage> {
         let (lx, ly, rx, ry) = self.bounds().await?;
         let full = self.device.screenshot().await?;
-        let x = lx.max(0) as u32;
-        let y = ly.max(0) as u32;
-        let w = (rx - lx).max(0) as u32;
-        let h = (ry - ly).max(0) as u32;
+        let image_width = i64::from(full.width());
+        let image_height = i64::from(full.height());
+        let left = lx.clamp(0, image_width);
+        let top = ly.clamp(0, image_height);
+        let right = rx.clamp(left, image_width);
+        let bottom = ry.clamp(top, image_height);
+        let (x, y) = (left as u32, top as u32);
+        let (w, h) = ((right - left) as u32, (bottom - top) as u32);
         Ok(image::imageops::crop_imm(&full, x, y, w, h).to_image())
     }
 
@@ -593,16 +597,15 @@ impl UiObject {
     /// (`click_gone`). Returns whether it disappeared.
     pub async fn click_gone(&self, maxretry: u32, interval: f64) -> Result<bool> {
         self.click_exists(None).await?;
-        let mut retry = maxretry;
-        while retry > 0 {
+        for _ in 0..maxretry {
             tokio::time::sleep(Duration::from_secs_f64(interval)).await;
             if !self.exists().await? {
                 return Ok(true);
             }
             self.click_exists(None).await?;
-            retry -= 1;
         }
-        Ok(false)
+        tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+        Ok(!self.exists().await?)
     }
 }
 

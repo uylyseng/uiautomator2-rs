@@ -21,6 +21,8 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "adbutils-rs"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ce24e773af895c9619518d38e8eee5d0c4ac549a6c0e8c77cf21b7fea5fa429"
 dependencies = [
  "async-stream",
  "chrono",

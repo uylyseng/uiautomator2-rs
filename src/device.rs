@@ -2,7 +2,7 @@
 //! `_AppMixIn`), delegating to three backends: JSON-RPC (on-device server),
 //! `adb_device` (the `adbutils` handle), and `shell`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adbutils::AdbDevice;
@@ -23,7 +23,7 @@ const OUR_APPS: [&str; 2] = ["com.github.uiautomator", "com.github.uiautomator.t
 #[derive(Clone)]
 pub struct Device {
     server: Arc<Server>,
-    settings: Arc<std::sync::Mutex<Settings>>,
+    settings: Arc<Mutex<Settings>>,
 }
 
 impl Device {
@@ -31,7 +31,7 @@ impl Device {
     pub(crate) fn new(server: Server) -> Self {
         Self {
             server: Arc::new(server),
-            settings: Arc::new(std::sync::Mutex::new(Settings::default())),
+            settings: Arc::new(Mutex::new(Settings::default())),
         }
     }
 
@@ -129,9 +129,9 @@ impl Device {
     /// Double tap (`double_click`).
     pub async fn double_click(&self, x: f64, y: f64, duration: f64) -> Result<()> {
         let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc("touchDown", json!([ax, ay])).await.ok();
+        self.jsonrpc("touchDown", json!([ax, ay])).await?;
         tokio::time::sleep(Duration::from_secs_f64(duration)).await;
-        self.jsonrpc("touchUp", json!([ax, ay])).await.ok();
+        self.jsonrpc("touchUp", json!([ax, ay])).await?;
         self.jsonrpc("click", json!([ax, ay])).await?;
         Ok(())
     }
@@ -434,15 +434,19 @@ impl Device {
     pub async fn app_list_running(&self) -> Result<Vec<String>> {
         use std::collections::HashSet;
         let out = self.adb().shell(["pm", "list", "packages"]).await?;
-        let packages: HashSet<&str> = out
+        let packages: Vec<&str> = out
             .lines()
             .filter_map(|l| l.trim().strip_prefix("package:"))
             .collect();
         let ps = self.compat_shell_ps().await?;
-        let procs: HashSet<&str> = ps.lines().filter_map(|l| l.split_whitespace().last()).collect();
+        let procs: HashSet<&str> = ps
+            .lines()
+            .filter_map(|l| l.split_whitespace().last())
+            .collect();
         Ok(packages
-            .intersection(&procs)
-            .map(|s| s.to_string())
+            .into_iter()
+            .filter(|package| procs.contains(*package))
+            .map(str::to_owned)
             .collect())
     }
 
@@ -547,8 +551,8 @@ impl Device {
             if fields.len() < 9 {
                 continue;
             }
-            if *fields.last().unwrap() == package_name {
-                return Ok(fields[1].parse::<i64>().ok());
+            if fields.last().is_some_and(|name| *name == package_name) {
+                return Ok(fields.get(1).and_then(|pid| pid.parse::<i64>().ok()));
             }
         }
         Ok(None)

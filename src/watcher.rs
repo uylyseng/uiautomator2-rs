@@ -137,7 +137,11 @@ impl Watcher {
         let this = self.clone();
         let handle = tokio::spawn(async move {
             while this.running.load(Ordering::SeqCst) {
-                let _ = this.run().await;
+                if let Err(error) = this.run().await {
+                    log::error!("watcher polling stopped after an error: {error}");
+                    this.running.store(false, Ordering::SeqCst);
+                    break;
+                }
                 tokio::time::sleep(interval).await;
             }
         });
@@ -214,18 +218,18 @@ impl Device {
         watcher: &Watcher,
         stable: Duration,
         timeout: Duration,
-    ) -> bool {
+    ) -> Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut last_fire = Instant::now();
         loop {
-            let fired = watcher.run().await.unwrap_or(false);
+            let fired = watcher.run().await?;
             if fired {
                 last_fire = Instant::now();
             } else if last_fire.elapsed() >= stable {
-                return true;
+                return Ok(true);
             }
             if Instant::now() >= deadline {
-                return false;
+                return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

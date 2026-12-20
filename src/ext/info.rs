@@ -20,18 +20,12 @@ impl Device {
     pub async fn device_info(&self) -> Result<DeviceInfo> {
         let adb = self.adb();
         Ok(DeviceInfo {
-            serial: adb.getprop("ro.serialno").await.unwrap_or_default(),
-            brand: adb.getprop("ro.product.brand").await.unwrap_or_default(),
-            model: adb.getprop("ro.product.model").await.unwrap_or_default(),
-            sdk: adb
-                .getprop("ro.build.version.sdk")
-                .await
-                .unwrap_or_default(),
-            version: adb
-                .getprop("ro.build.version.release")
-                .await
-                .unwrap_or_default(),
-            arch: adb.getprop("ro.product.cpu.abi").await.unwrap_or_default(),
+            serial: adb.getprop("ro.serialno").await?,
+            brand: adb.getprop("ro.product.brand").await?,
+            model: adb.getprop("ro.product.model").await?,
+            sdk: adb.getprop("ro.build.version.sdk").await?,
+            version: adb.getprop("ro.build.version.release").await?,
+            arch: adb.getprop("ro.product.cpu.abi").await?,
         })
     }
 

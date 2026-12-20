@@ -20,11 +20,21 @@ impl Session {
         if !attach {
             device.app_start(package_name, None).await?;
         }
-        let pid = pidof(&device, package_name).await;
+        let pid = match pidof(&device, package_name).await {
+            Some(pid) => pid,
+            None if !attach => {
+                let pid = device.app_wait(package_name, 20.0, false).await?;
+                if pid == 0 {
+                    return Err(Error::AppNotFound(package_name.to_string()));
+                }
+                pid
+            }
+            None => return Err(Error::AppNotFound(package_name.to_string())),
+        };
         Ok(Self {
             device: device.clone(),
             package_name: package_name.to_string(),
-            pid,
+            pid: Some(pid),
         })
     }
 
@@ -52,20 +62,27 @@ impl Session {
     /// Mirrors `Session.jsonrpc_call`'s pid guard.
     pub async fn check_alive(&self) -> Result<()> {
         let current = self.pid().await;
-        if current != self.pid {
-            return Err(Error::SessionBroken(format!(
+        match (self.pid, current) {
+            (Some(expected), Some(actual)) if expected == actual => Ok(()),
+            _ => Err(Error::SessionBroken(format!(
                 "{} pid changed {:?} -> {:?}",
                 self.package_name, self.pid, current
-            )));
+            ))),
         }
-        Ok(())
     }
 
     /// Restart the app and refresh the session pid (`restart`).
     pub async fn restart(&mut self) -> Result<()> {
         self.device.app_stop(&self.package_name).await?;
         self.device.app_start(&self.package_name, None).await?;
-        self.pid = pidof(&self.device, &self.package_name).await;
+        let pid = self
+            .device
+            .app_wait(&self.package_name, 20.0, false)
+            .await?;
+        if pid == 0 {
+            return Err(Error::AppNotFound(self.package_name.clone()));
+        }
+        self.pid = Some(pid);
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 
 Async Rust client for [uiautomator2](https://github.com/openatx/uiautomator2)
 Android UI automation. A port of the Python library, built on the
-[`adbutils`](../adbutils-rust) crate.
+[`adbutils-rs`](https://crates.io/crates/adbutils-rs) crate.
 
 Talks to an on-device HTTP/JSON-RPC server (`u2.jar`, launched via `app_process`)
 over a raw adb `tcp:` socket — no host-side port forward.
@@ -59,7 +59,7 @@ async fn main() -> uiautomator2::Result<()> {
 ## Assets
 
 `u2.jar` (v0.4.0) and `app-uiautomator.apk` (v2.4.0) are vendored under `assets/`
-and embedded via `include_bytes!`. `build.rs` re-fetches them if missing.
+and embedded via `include_bytes!`; both files must be present when building.
 
 ## Testing
 
@@ -82,9 +82,8 @@ cargo test --features e2e,image,ext,screenrecord -- --test-threads=1
 
 ## Notes / parity gaps
 
-- Deferred UiObject extras: `child_by_text/description/instance`, spatial
-  `left/right/up/down`, and the fluent `scroll()/fling()` builder (direct
-  `scroll_*`/`fling_*` methods are present).
+- Some Python convenience APIs remain outside the Rust surface; see the changelog
+  for implemented parity additions and remaining feature-specific limitations.
 - The minicap live-frame path needs the legacy atx-agent (not served by `u2.jar`);
   prefer the native `start_recording`.
 - `ext/perf` charts (matplotlib) and the `ext/info` phone-model table are deferred.

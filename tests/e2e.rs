@@ -386,3 +386,163 @@ async fn ime_install_and_enable_then_restore() {
         let _ = d.adb().shell(["ime", "set", &original]).await;
     }
 }
+
+// ---- Full parity smoke tests ----
+
+#[tokio::test]
+async fn app_start_wait_and_stop() {
+    let d = dev().await;
+    d.app_start("com.android.settings", None).await.unwrap();
+    let pid = d
+        .app_wait("com.android.settings", 10.0, true)
+        .await
+        .unwrap();
+    assert!(pid > 0, "Settings app should launch and return a PID");
+    let current = d.app_current().await.unwrap();
+    assert!(
+        d.wait_activity(&current.activity, 5.0).await.unwrap(),
+        "current activity did not remain foreground: {}",
+        current.activity
+    );
+    d.app_stop("com.android.settings").await.unwrap();
+}
+
+#[tokio::test]
+async fn app_list_and_uninstall_nonexistent() {
+    let d = dev().await;
+    let third_party = d.app_list(&["-3"]).await.unwrap();
+    assert!(
+        third_party.iter().all(|package| !package.is_empty()),
+        "app_list returned an invalid package"
+    );
+
+    let success = d
+        .app_uninstall("com.example.u2rs_package_that_does_not_exist")
+        .await
+        .unwrap();
+    assert!(!success, "uninstalling a nonexistent package should fail");
+}
+
+#[tokio::test]
+async fn unlock_screen_no_error() {
+    let d = dev().await;
+    d.unlock().await.unwrap();
+    let info = d.info().await.unwrap();
+    assert_eq!(info.get("screenOn").and_then(|v| v.as_bool()), Some(true));
+}
+
+#[tokio::test]
+async fn uiobject_gesture_and_click_gone() {
+    let d = dev().await;
+    d.press("home").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let obj = d.find(Selector::new().class_name("android.widget.FrameLayout"));
+    obj.must_wait(true, Some(5.0)).await.unwrap();
+    let bounds = obj.bounds().await.unwrap();
+    let (lx, ly, rx, ry) = bounds;
+    let cx = ((lx + rx) / 2) as f64;
+    let cy = ((ly + ry) / 2) as f64;
+    obj.gesture(
+        (cx - 50.0, cy),
+        (cx + 50.0, cy),
+        (cx - 10.0, cy),
+        (cx + 10.0, cy),
+        10,
+    )
+    .await
+    .unwrap();
+
+    let missing = d.find(Selector::new().text("__u2rs_missing_click_gone_target__"));
+    assert!(missing.click_gone(1, 0.1).await.unwrap());
+}
+
+#[tokio::test]
+async fn session_open_restart_and_close() {
+    let d = dev().await;
+    d.app_start("com.android.settings", None).await.unwrap();
+
+    let mut session = uiautomator2::Session::open(d, "com.android.settings", true)
+        .await
+        .unwrap();
+    assert_eq!(session.package_name(), "com.android.settings");
+    assert!(session.running().await);
+
+    session.restart().await.unwrap();
+    session.check_alive().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn facebook_open_own_profile() {
+    const FACEBOOK: &str = "com.facebook.katana";
+
+    let d = dev().await;
+    d.app_start(FACEBOOK, None)
+        .await
+        .expect("Facebook must be installed to run this e2e test");
+    let pid = d
+        .app_wait(FACEBOOK, 30.0, true)
+        .await
+        .expect("failed waiting for Facebook to open");
+    assert!(pid > 0, "Facebook did not become the foreground app");
+
+    let mut profile_opened = false;
+    for selector in [
+        Selector::new().description_contains("Profile, tab"),
+        Selector::new().description("Go to profile"),
+        Selector::new().description("Profile"),
+        Selector::new().description("Your profile"),
+        Selector::new().text("Profile"),
+        Selector::new().text("Your profile"),
+        Selector::new().text("You"),
+    ] {
+        if d.find(selector).click_exists(Some(1.0)).await.unwrap() {
+            profile_opened = true;
+            break;
+        }
+    }
+
+    if !profile_opened {
+        let menu = d.find(Selector::new().description("Menu"));
+        if menu.click_exists(Some(1.0)).await.unwrap() {
+            for label in ["See your profile", "Your profile"] {
+                if d.find(Selector::new().text(label))
+                    .click_exists(Some(1.0))
+                    .await
+                    .unwrap()
+                {
+                    profile_opened = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        profile_opened,
+        "could not find a Facebook Profile/You tab or See your profile action; ensure the app is signed in"
+    );
+    let profile_marker_found = [
+        Selector::new().text("Edit profile"),
+        Selector::new().description("Edit profile"),
+        Selector::new().text("Add to story"),
+        Selector::new().description("Add to story"),
+    ];
+    let mut profile_loaded = false;
+    for marker in profile_marker_found {
+        if d.find(marker).wait(true, Some(10.0)).await.unwrap() {
+            profile_loaded = true;
+            break;
+        }
+    }
+    assert!(
+        profile_loaded,
+        "Facebook profile navigation completed, but no expected profile control appeared"
+    );
+    assert_eq!(
+        d.app_current().await.unwrap().package,
+        FACEBOOK,
+        "expected to remain in Facebook"
+    );
+}
