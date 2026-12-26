@@ -121,6 +121,9 @@ impl Server {
             return Err(Error::Connect("connect timeout must be > 0".into()));
         }
         let fut = async {
+            if jsonrpc::ping(&self.dev, self.port).await && self.check_device_apk_size().await {
+                return Ok(());
+            }
             self.setup_apk().await?;
             // Drop a finished process handle.
             {
@@ -145,9 +148,17 @@ impl Server {
         }
     }
 
-    /// Push `u2.apk` if the device copy's MD5 differs (`_setup_apk`).
+    /// Push `u2.apk` when missing or mismatched in size (`_setup_apk`).
+    /// Uses fast adb `STAT` size check first (matching upstream `3.15.0`),
+    /// falling back to MD5 only if `stat` fails.
     async fn setup_apk(&self) -> Result<()> {
-        if self.check_device_apk_hash().await {
+        if let Ok(info) = self.dev.sync().stat(&self.apk_path).await {
+            if info.mode & 0o040000 != 0 {
+                let _ = self.dev.shell(["rm", "-rf", &self.apk_path]).await;
+            } else if info.mtime.is_some() && u64::from(info.size) == U2_APK.len() as u64 {
+                return Ok(());
+            }
+        } else if self.check_device_apk_hash().await {
             return Ok(());
         }
         if let Some(parent) = parent_dir(&self.apk_path) {
@@ -158,6 +169,18 @@ impl Server {
             .push_bytes(U2_APK, &self.apk_path, 0o644)
             .await?;
         Ok(())
+    }
+
+    /// Fast size-only check via adb `STAT` (avoids reading 3.7 MB for MD5).
+    async fn check_device_apk_size(&self) -> bool {
+        match self.dev.sync().stat(&self.apk_path).await {
+            Ok(info) => {
+                info.mode & 0o040000 == 0
+                    && info.mtime.is_some()
+                    && u64::from(info.size) == U2_APK.len() as u64
+            }
+            Err(_) => false,
+        }
     }
 
     /// True if the on-device APK's MD5 matches the embedded one
@@ -238,7 +261,7 @@ impl Server {
                     "server not ready: {buffer}"
                 )));
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
         }
     }
 
@@ -267,6 +290,7 @@ impl Server {
                 e @ (Error::Http(_) | Error::HttpTimeout(_) | Error::UiAutomationNotConnected(_)),
             ) => {
                 log::warn!("jsonrpc transport error, recovering: {e}");
+                self.reconnect_if_remote().await;
                 self.stop().await?;
                 self.start().await?;
                 jsonrpc::jsonrpc_call(&self.dev, self.port, method, params, timeout).await
@@ -279,6 +303,26 @@ impl Server {
     pub async fn is_alive(&self) -> bool {
         jsonrpc::ping(&self.dev, self.port).await
     }
+
+    /// Best-effort reconnect for remote TCP serials (`ip:port`) after an adb
+    /// transport drop or `adb kill-server`.
+    async fn reconnect_if_remote(&self) {
+        let Some(serial) = self.dev.serial() else {
+            return;
+        };
+        if !is_remote_tcp_serial(serial) {
+            return;
+        }
+        let client = adbutils::AdbClient::default();
+        let _ = client.connect(serial, Some(Duration::from_secs(5))).await;
+    }
+}
+
+fn is_remote_tcp_serial(serial: &str) -> bool {
+    let Some((host, port)) = serial.rsplit_once(':') else {
+        return false;
+    };
+    host.parse::<std::net::Ipv4Addr>().is_ok() && port.parse::<u16>().is_ok()
 }
 
 #[cfg(test)]
@@ -315,5 +359,14 @@ mod tests {
         );
         assert_eq!(parent_dir("/u2.apk"), None);
         assert_eq!(parent_dir("u2.apk"), None);
+    }
+
+    #[test]
+    fn detects_remote_tcp_serials() {
+        assert!(is_remote_tcp_serial("127.0.0.1:16384"));
+        assert!(is_remote_tcp_serial("192.168.1.50:5555"));
+        assert!(!is_remote_tcp_serial("emulator-5554"));
+        assert!(!is_remote_tcp_serial("ABCDEF123456"));
+        assert!(!is_remote_tcp_serial("127.0.0.1:notaport"));
     }
 }

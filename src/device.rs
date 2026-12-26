@@ -200,6 +200,29 @@ impl Device {
         Ok(())
     }
 
+    /// Long press at (x, y) implemented as a zero-length swipe (`long_click(use_swipe=True)`).
+    /// Applies the upstream `1.5×` long-press ratio and bounds `duration` to leave
+    /// headroom before `HTTP_TIMEOUT` so RPC retry cannot duplicate the gesture.
+    pub async fn long_click_swipe(&self, x: f64, y: f64, duration: f64) -> Result<()> {
+        const STEP_SECS: f64 = 0.005;
+        const PRESS_RATIO: f64 = 1.5;
+        const MARGIN_SECS: f64 = 10.0;
+        let max_duration = (HTTP_TIMEOUT - MARGIN_SECS) / PRESS_RATIO;
+        if !(0.0..=max_duration).contains(&duration) {
+            return Err(Error::RpcInvalid(format!(
+                "long_click_swipe duration {duration}s must be in 0.0..={max_duration:.1}s"
+            )));
+        }
+        let (ax, ay) = self.abs_pos(x, y).await?;
+        let steps = ((duration / STEP_SECS) * PRESS_RATIO).round().max(2.0) as i64;
+        self.jsonrpc(
+            "swipe",
+            swipe_params(ax, ay, ax, ay, steps, self.display_id),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Swipe from (fx, fy) to (tx, ty) (`swipe`). `duration` → steps
     /// (`int(duration*200)`); defaults to `SCROLL_STEPS`.
     pub async fn swipe(
@@ -342,13 +365,38 @@ impl Device {
     /// Screenshot (`takeScreenshot`, base64 JPEG on display 0 with adb fallback;
     /// `adb screencap -d <display_id>` on secondary displays).
     pub async fn screenshot(&self) -> Result<RgbImage> {
+        self.screenshot_with_quality(Some(80)).await
+    }
+
+    /// Screenshot with optional JPEG quality (`1..=100`). Passing `None` on
+    /// display 0 requests a lossless PNG from `GET /screenshot/0` (with adb
+    /// fallback).
+    pub async fn screenshot_with_quality(&self, quality: Option<u8>) -> Result<RgbImage> {
         if self.display_id != 0 {
             return Ok(self
                 .adb()
                 .screenshot(Some(self.display_id as i32), true)
                 .await?);
         }
-        match self.jsonrpc("takeScreenshot", json!([1, 80])).await {
+        if quality.is_none() {
+            if let Ok(resp) = crate::jsonrpc::http_request(
+                self.adb(),
+                self.server.port(),
+                "GET",
+                "/screenshot/0",
+                None,
+                Duration::from_secs_f64(HTTP_TIMEOUT),
+            )
+            .await
+            {
+                if let Ok(img) = image::load_from_memory(&resp.body) {
+                    return Ok(img.to_rgb8());
+                }
+            }
+            return Ok(self.adb().screenshot(None, true).await?);
+        }
+        let q = quality.unwrap_or(80).clamp(1, 100);
+        match self.jsonrpc("takeScreenshot", json!([1, q])).await {
             Ok(Value::String(b64)) => {
                 use base64::Engine;
                 // The server may wrap the base64 with newlines; strip whitespace.
@@ -366,10 +414,28 @@ impl Device {
 
     /// Dump the window hierarchy XML (`dumpWindowHierarchy`), retried 3× on empty.
     pub async fn dump_hierarchy(&self, compressed: bool, max_depth: i64) -> Result<String> {
-        let params = if self.display_id == 0 {
-            json!([compressed, max_depth])
+        self.dump_hierarchy_ext(compressed, max_depth, None).await
+    }
+
+    /// Dump the window hierarchy XML with optional `root_in_active` flag
+    /// (matching `dump_hierarchy(..., root_in_active=...)`).
+    pub async fn dump_hierarchy_ext(
+        &self,
+        compressed: bool,
+        max_depth: i64,
+        root_in_active: Option<bool>,
+    ) -> Result<String> {
+        let params = if self.display_id != 0 {
+            json!([
+                compressed,
+                max_depth,
+                root_in_active.unwrap_or(false),
+                self.display_id
+            ])
+        } else if let Some(active) = root_in_active {
+            json!([compressed, max_depth, active])
         } else {
-            json!([compressed, max_depth, false, self.display_id])
+            json!([compressed, max_depth])
         };
         for _ in 0..3 {
             let v = self.jsonrpc("dumpWindowHierarchy", params.clone()).await?;

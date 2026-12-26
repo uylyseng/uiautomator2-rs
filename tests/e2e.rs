@@ -535,6 +535,55 @@ async fn virtual_display_lifecycle_and_scoping() {
 }
 
 #[tokio::test]
+async fn parity_extras_lossless_hierarchy_touch_files_xpath_and_fps() {
+    let d = dev().await;
+
+    // Lossless PNG screenshot via /screenshot/0.
+    let png = d.screenshot_with_quality(None).await.unwrap();
+    assert!(png.width() > 0 && png.height() > 0);
+
+    // dump_hierarchy_ext with root_in_active.
+    let xml = d.dump_hierarchy_ext(false, 50, Some(true)).await.unwrap();
+    assert!(xml.contains("<hierarchy"));
+
+    // long_click_swipe gesture.
+    d.press("home").await.unwrap();
+    d.long_click_swipe(0.5, 0.5, 0.2).await.unwrap();
+
+    // ime_window query (may be None when keyboard hidden, must not error).
+    let _ = d.ime_window().await.unwrap();
+
+    // push / pull round-trip.
+    let local_src = std::env::temp_dir().join(format!("u2rs-push-{}.txt", std::process::id()));
+    let local_dst = std::env::temp_dir().join(format!("u2rs-pull-{}.txt", std::process::id()));
+    let remote = "/data/local/tmp/u2rs_e2e_roundtrip.txt";
+    std::fs::write(&local_src, b"hello-u2rs").unwrap();
+    let pushed = d.push(&local_src, remote, 0o644).await.unwrap();
+    assert_eq!(pushed, 10);
+    let pulled = d.pull(remote, &local_dst).await.unwrap();
+    assert_eq!(pulled, 10);
+    assert_eq!(std::fs::read(&local_dst).unwrap(), b"hello-u2rs");
+    let _ = d.shell(["rm", "-f", remote]).await;
+    let _ = std::fs::remove_file(&local_src);
+    let _ = std::fs::remove_file(&local_dst);
+
+    // XPath swipe & scroll.
+    #[cfg(feature = "xpath")]
+    {
+        let xp = d.xpath("//android.widget.FrameLayout");
+        xp.swipe(Direction::Up, 0.5, 5.0).await.unwrap();
+        let _ = xp.scroll(Direction::Down, 5.0).await.unwrap();
+    }
+
+    // Perf FPS sampling.
+    #[cfg(feature = "ext")]
+    {
+        let fps = d.perf("com.android.settings").fps().await.unwrap();
+        assert!(fps >= 0.0);
+    }
+}
+
+#[tokio::test]
 async fn facebook_open_own_profile() {
     const FACEBOOK: &str = "com.facebook.katana";
 

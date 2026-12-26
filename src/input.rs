@@ -201,9 +201,68 @@ impl Device {
         Ok(())
     }
 
+    /// Clear the focused input text without switching the global IME.
+    /// Uses `clearInputText` on display 0 and `set_text("")` on secondary displays.
+    pub async fn clear_text_focused(&self) -> Result<()> {
+        if self.display_id() != 0 {
+            self.find(Selector::new().focused(true)).set_text("").await
+        } else {
+            self.jsonrpc("clearInputText", serde_json::json!([]))
+                .await?;
+            Ok(())
+        }
+    }
+
+    /// Type `text` via clipboard + `pasteClipboard` on display 0, restoring the
+    /// previous clipboard afterward (mirrors Python `Device.send_keys` on display 0).
+    pub async fn send_keys_clipboard(&self, text: &str) -> Result<()> {
+        let previous = self.clipboard().await.unwrap_or_default();
+        self.set_clipboard(text, None).await?;
+        let paste_res = self.jsonrpc("pasteClipboard", serde_json::json!([])).await;
+        if paste_res.is_ok() && !text.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Ok(val) = self
+                    .jsonrpc(
+                        "getText",
+                        serde_json::json!([Selector::new().focused(true).to_value()]),
+                    )
+                    .await
+                {
+                    if val.as_str().is_some_and(|s| s.contains(text)) {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let _ = self.set_clipboard(&previous, None).await;
+        paste_res?;
+        Ok(())
+    }
+
     /// Trigger an IME editor action such as search/go/done (`send_action`).
-    /// Ensures the AdbKeyboard is active first.
+    /// On display 0, activates AdbKeyboard and sends the broadcast. On secondary
+    /// displays, only the default action (`SmartEnter` or `Code(0)`) is allowed
+    /// and is routed through `sendAction(0, display_id)` without switching IME.
     pub async fn send_action(&self, action: EditorAction) -> Result<()> {
+        if self.display_id() != 0 {
+            match action {
+                EditorAction::SmartEnter | EditorAction::Code(0) => {
+                    self.jsonrpc("sendAction", serde_json::json!([0, self.display_id()]))
+                        .await?;
+                    return Ok(());
+                }
+                other => {
+                    return Err(Error::InputIme(format!(
+                        "send_action on secondary display only supports SmartEnter or Code(0), got {other:?}"
+                    )));
+                }
+            }
+        }
         self.set_input_ime(true).await?;
         match action.code() {
             Some(code) => {

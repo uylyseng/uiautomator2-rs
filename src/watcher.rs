@@ -160,6 +160,21 @@ impl Watcher {
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
+
+    /// Sleep for `duration`, polling registered watchers every 500 ms
+    /// (mirrors `d.xpath.sleep_watch`).
+    pub async fn sleep_watch(&self, duration: Duration) -> Result<()> {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            let _ = self.run().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+        }
+        Ok(())
+    }
 }
 
 /// Accumulates xpaths for a watcher, then attaches an action.
@@ -232,6 +247,23 @@ impl Device {
                 return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+impl crate::xpath::XPathSelector {
+    /// Poll `watcher` while waiting for the element, then click its center.
+    pub async fn click_watched(&self, watcher: &Watcher, timeout: f64) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            if self.exists().await? {
+                return self.click(1.0).await;
+            }
+            let _ = watcher.run().await?;
+            if Instant::now() >= deadline {
+                return self.click(0.1).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
 }

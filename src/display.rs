@@ -237,6 +237,29 @@ impl Device {
         Ok(parse_displays(&v))
     }
 
+    /// Bounds `(left, top, right, bottom)` of the IME window on this handle's
+    /// display (`getImeWindow`), or `None` if no IME window is shown there.
+    pub async fn ime_window(&self) -> Result<Option<(i64, i64, i64, i64)>> {
+        let v = self
+            .jsonrpc("getImeWindow", json!([self.display_id()]))
+            .await?;
+        let Some(arr) = v.as_array() else {
+            return Ok(None);
+        };
+        if arr.len() < 4 {
+            return Ok(None);
+        }
+        let (Some(l), Some(t), Some(r), Some(b)) = (
+            arr[0].as_i64(),
+            arr[1].as_i64(),
+            arr[2].as_i64(),
+            arr[3].as_i64(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some((l, t, r, b)))
+    }
+
     /// Read the raw `Display.getFlags()` bitmask of a display (`getDisplayFlags`).
     /// Returns `-1` when the display is unknown or the platform does not expose flags.
     pub async fn get_display_flags(&self, display_id: i64) -> Result<i64> {

@@ -43,10 +43,27 @@ Upgrades the bundled device server/IME and ports `openatx/uiautomator2`
 
 **Helpers, XPath gestures & optional CLI:**
 
-- Added `Device::shell`, `Device::push`, and `Device::pull`.
+- Added `Device::shell`, `Device::push`, `Device::pull`,
+  `Device::screenshot_with_quality` (lossless `GET /screenshot/0` PNG when
+  `None`), `Device::dump_hierarchy_ext` (`root_in_active`),
+  `Device::long_click_swipe`, `Device::ime_window`,
+  `Device::send_keys_clipboard`, `Device::clear_text_focused`, and
+  secondary-display `send_action(SmartEnter | Code(0))`.
+- Performance: coarse-to-fine pyramid template matching (`src/image.rs`,
+  ~21× faster in release: `5.82 s` → `0.27 s` incl. screenshot), faster
+  `75 ms` `/ping` poll + `STAT` APK size check + warm `/ping` fast-path
+  (`src/server.rs`), and trimmed `image` crate features (`jpeg`, `png`).
+- Added `Perf::fps` / `Perf::sample` / `Perf::write_chart_report` /
+  `render_svg_chart` (`ext`), `lookup_market_name` + `DeviceInfo::market_name`
+  (`ext/info`), `HtmlReport` `steps.json` + status badges + timestamps +
+  `record_long_click` (`ext/htmlreport`), `match_in_multiscale` /
+  `Device::image_match_multiscale` (`image`), `Watcher::sleep_watch` /
+  `XPathSelector::click_watched` (`xpath`), and remote TCP reconnect in
+  `Server`.
 - Added `XPathSelector::swipe` and `XPathSelector::scroll`.
 - Added optional `cli` feature building `u2` (`init`, `purge`, `current`,
-  `screenshot`, `install`, `uninstall`).
+  `screenshot`, `shell`, `push`, `pull`, `install`, `uninstall`, `doctor`,
+  `version`).
 
 Verified with unit tests (`cargo test --all-features`) and clippy; real-device
 e2e verification pending an attached Android device.

@@ -16,8 +16,13 @@ fn print_usage() {
          \x20 purge                       Remove u2 server files and helper packages\n\
          \x20 current                     Print foreground app info as JSON\n\
          \x20 screenshot [FILENAME]       Save a screenshot (default: screenshot.jpg)\n\
+         \x20 shell <CMD...>              Run an adb shell command\n\
+         \x20 push <SRC> <DST>            Push a local file to the device\n\
+         \x20 pull <SRC> <DST>            Pull a remote file/directory from the device\n\
          \x20 install <PATH_OR_URL>       Install an APK\n\
-         \x20 uninstall [--all] [PKG]     Uninstall a package or all third-party packages"
+         \x20 uninstall [--all] [PKG]     Uninstall a package or all third-party packages\n\
+         \x20 doctor                      Check adb connectivity, server ping, and IME status\n\
+         \x20 version                     Print crate and bundled u2.apk versions"
     );
 }
 
@@ -105,6 +110,70 @@ async fn run() -> Result<()> {
             img.save(out)
                 .map_err(|e| uiautomator2::Error::Io(std::io::Error::other(e)))?;
             println!("saved {out}");
+        }
+        "shell" => {
+            if rest.is_empty() {
+                eprintln!("error: shell requires <CMD...>");
+                std::process::exit(2);
+            }
+            let d = uiautomator2::connect(serial.as_deref()).await?;
+            let out = d.shell(rest).await?;
+            println!("{out}");
+        }
+        "push" => {
+            if rest.len() < 2 {
+                eprintln!("error: push requires <SRC> <DST>");
+                std::process::exit(2);
+            }
+            let d = uiautomator2::connect(serial.as_deref()).await?;
+            let n = d.push(&rest[0], &rest[1], 0o644).await?;
+            println!("pushed {n} bytes to {}", rest[1]);
+        }
+        "pull" => {
+            if rest.len() < 2 {
+                eprintln!("error: pull requires <SRC> <DST>");
+                std::process::exit(2);
+            }
+            let d = uiautomator2::connect(serial.as_deref()).await?;
+            let n = d.pull(&rest[0], &rest[1]).await?;
+            println!("pulled {n} bytes to {}", rest[1]);
+        }
+        "doctor" => {
+            let client = adbutils::AdbClient::default();
+            let dev = match serial.as_deref() {
+                Some(s) => client.device(s),
+                None => client.any_device().await?,
+            };
+            let ser = dev.serial().unwrap_or("unknown");
+            let sdk = dev
+                .shell(["getprop", "ro.build.version.sdk"])
+                .await
+                .unwrap_or_default();
+            let rel = dev
+                .shell(["getprop", "ro.build.version.release"])
+                .await
+                .unwrap_or_default();
+            let alive = uiautomator2::jsonrpc::ping(&dev, uiautomator2::DEFAULT_SERVER_PORT).await;
+            println!("device: {ser} (Android {rel}, SDK {sdk})");
+            println!("server_ping: {alive}");
+            println!("u2_apk_version: {}", uiautomator2::server::U2_APK_VERSION);
+            println!(
+                "remote_apk_path: {}",
+                uiautomator2::server::remote_apk_path()
+            );
+            if let Ok(ime) = dev
+                .shell(["settings", "get", "secure", "default_input_method"])
+                .await
+            {
+                println!("default_ime: {ime}");
+            }
+        }
+        "version" => {
+            println!(
+                "uiautomator2-rs {} (u2.apk {})",
+                env!("CARGO_PKG_VERSION"),
+                uiautomator2::server::U2_APK_VERSION
+            );
         }
         "install" => {
             let Some(target) = rest.first() else {

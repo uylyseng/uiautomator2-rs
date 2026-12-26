@@ -45,7 +45,7 @@ regex = "1"
 log = "0.4"
 base64 = "0.22"
 md-5 = "0.10"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Optional (feature-gated)

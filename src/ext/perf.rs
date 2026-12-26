@@ -67,6 +67,17 @@ impl Perf {
         Ok(compute_cpu((t1, idle1, p1), (t2, idle2, p2)))
     }
 
+    /// Estimate frames-per-second via `dumpsys gfxinfo <package> framestats`.
+    /// Returns `0.0` when no valid completed frames are reported.
+    pub async fn fps(&self) -> Result<f64> {
+        let out = self
+            .device
+            .adb()
+            .shell(["dumpsys", "gfxinfo", &self.package_name, "framestats"])
+            .await?;
+        Ok(parse_gfxinfo_fps(&out))
+    }
+
     /// Collect `(total_cpu, idle, process_jiffies)` (`_cpu_rawdata_collect`).
     async fn cpu_raw(&self, pid: i32) -> Result<(i64, i64, i64)> {
         let stat = self.device.adb().shell(["cat", "/proc/stat"]).await?;
@@ -116,9 +127,169 @@ fn compute_cpu(a: (i64, i64, i64), b: (i64, i64, i64)) -> (f64, f64) {
     ((pcpu * 10.0).round() / 10.0, (scpu * 10.0).round() / 10.0)
 }
 
+fn parse_gfxinfo_fps(output: &str) -> f64 {
+    let mut in_profile = false;
+    let mut total_ms = 0.0f64;
+    let mut frames = 0usize;
+    for line in output.lines() {
+        let t = line.trim();
+        if t == "---PROFILEDATA---" {
+            in_profile = !in_profile;
+            continue;
+        }
+        if !in_profile || t.starts_with("Flags,") || t.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = t.split(',').collect();
+        // Android framestats: col 1 = IntendedVsync, col 13 = FrameCompleted (ns).
+        if cols.len() >= 14 {
+            if let (Ok(start), Ok(end)) = (cols[1].parse::<i64>(), cols[13].parse::<i64>()) {
+                if start > 0 && end > start {
+                    // Android rounds each frame's presentation time up to the 16.67 ms vsync slot.
+                    let dur_ms = (end - start) as f64 / 1_000_000.0;
+                    total_ms += dur_ms.max(1000.0 / 60.0);
+                    frames += 1;
+                }
+            }
+        }
+    }
+    if frames == 0 || total_ms <= 0.0 {
+        return 0.0;
+    }
+    let fps = (frames as f64 * 1000.0 / total_ms).min(120.0);
+    (fps * 10.0).round() / 10.0
+}
+
+/// One performance measurement snapshot.
+#[derive(Debug, Clone)]
+pub struct PerfSample {
+    pub timestamp: String,
+    pub memory_kb: i64,
+    pub pcpu: f64,
+    pub scpu: f64,
+    pub fps: f64,
+}
+
+impl Perf {
+    /// Collect a single memory + FPS (+ optional CPU when `pid` is known) snapshot.
+    pub async fn sample(&self, pid: Option<i32>) -> Result<PerfSample> {
+        let memory_kb = self.memory().await?;
+        let (pcpu, scpu) = match pid {
+            Some(p) => self.cpu(p).await?,
+            None => (0.0, 0.0),
+        };
+        let fps = self.fps().await?;
+        Ok(PerfSample {
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            memory_kb,
+            pcpu,
+            scpu,
+            fps,
+        })
+    }
+
+    /// Write a self-contained SVG/HTML chart report for `samples` to `path`.
+    pub fn write_chart_report(
+        &self,
+        samples: &[PerfSample],
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<()> {
+        let mem: Vec<f64> = samples
+            .iter()
+            .map(|s| s.memory_kb as f64 / 1024.0)
+            .collect();
+        let cpu: Vec<f64> = samples.iter().map(|s| s.pcpu).collect();
+        let fps: Vec<f64> = samples.iter().map(|s| s.fps).collect();
+        let html = format!(
+            "<!doctype html><meta charset=utf-8><title>Perf Report - {}</title>\
+             <style>body{{font-family:sans-serif;max-width:860px;margin:24px auto;padding:0 16px}}\
+             section{{margin:20px 0}}</style>\
+             <h1>Performance: {} ({} samples)</h1>\
+             <section>{}</section><section>{}</section><section>{}</section>",
+            self.package_name,
+            self.package_name,
+            samples.len(),
+            render_svg_chart("Memory PSS", "MB", &mem, "#2563eb"),
+            render_svg_chart("Process CPU", "%", &cpu, "#dc2626"),
+            render_svg_chart("FPS", "fps", &fps, "#16a34a"),
+        );
+        std::fs::write(path, html)?;
+        Ok(())
+    }
+}
+
+/// Render a pure-Rust SVG line chart for `values` (replaces matplotlib charts).
+pub fn render_svg_chart(title: &str, unit: &str, values: &[f64], color: &str) -> String {
+    let (w, h, pad) = (720.0_f64, 180.0_f64, 28.0_f64);
+    let inner_w = w - pad * 2.0;
+    let inner_h = h - pad * 2.0;
+    if values.is_empty() {
+        return format!(
+            "<svg width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" xmlns=\"http://www.w3.org/2000/svg\">\
+             <rect width=\"100%\" height=\"100%\" fill=\"#f8fafc\" stroke=\"#e2e8f0\"/>\
+             <text x=\"{pad}\" y=\"22\" font-size=\"14\" fill=\"#0f172a\">{title} ({unit}) — no samples</text></svg>"
+        );
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let avg = values.iter().sum::<f64>() / values.len() as f64;
+    let span = (max - min).max(1e-6);
+    let mut points = String::new();
+    for (i, &val) in values.iter().enumerate() {
+        let x = if values.len() == 1 {
+            pad + inner_w / 2.0
+        } else {
+            pad + inner_w * (i as f64 / (values.len() - 1) as f64)
+        };
+        let y = pad + inner_h - ((val - min) / span) * inner_h;
+        if !points.is_empty() {
+            points.push(' ');
+        }
+        points.push_str(&format!("{x:.1},{y:.1}"));
+    }
+    format!(
+        "<svg width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" xmlns=\"http://www.w3.org/2000/svg\">\
+         <rect width=\"100%\" height=\"100%\" fill=\"#f8fafc\" stroke=\"#e2e8f0\"/>\
+         <text x=\"{pad}\" y=\"20\" font-size=\"14\" font-weight=\"600\" fill=\"#0f172a\">{title} ({unit})</text>\
+         <text x=\"{}\" y=\"20\" text-anchor=\"end\" font-size=\"12\" fill=\"#475569\">min {min:.1} · avg {avg:.1} · max {max:.1}</text>\
+         <polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" points=\"{points}\"/></svg>",
+        w - pad
+    )
+}
+
 impl Device {
     /// A performance sampler for `package_name` (`d.perf`-style).
     pub fn perf(&self, package_name: impl Into<String>) -> Perf {
         Perf::new(self.clone(), package_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gfxinfo_fps_computes_rate() {
+        let sample = "\
+---PROFILEDATA---
+Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,AnimationStart,PerformTraversalsStart,DrawStart,SyncQueued,SyncStart,IssueDrawCommandsStart,SwapBuffers,FrameCompleted,DequeueBufferDuration,QueueBufferDuration,
+0,1000000000,1000000000,0,0,0,0,0,0,0,0,0,0,1016666667,0,0,
+0,2000000000,2000000000,0,0,0,0,0,0,0,0,0,0,2016666667,0,0,
+0,3000000000,3000000000,0,0,0,0,0,0,0,0,0,0,3033333334,0,0,
+---PROFILEDATA---
+";
+        let fps = parse_gfxinfo_fps(sample);
+        assert!(fps > 40.0 && fps <= 60.0, "unexpected fps {fps}");
+        assert_eq!(parse_gfxinfo_fps("no profile data"), 0.0);
+    }
+
+    #[test]
+    fn render_svg_chart_handles_empty_single_and_series() {
+        assert!(render_svg_chart("FPS", "fps", &[], "#000").contains("no samples"));
+        let one = render_svg_chart("Mem", "MB", &[100.0], "#00f");
+        assert!(one.contains("<polyline"));
+        let many = render_svg_chart("CPU", "%", &[10.0, 25.0, 40.0], "#f00");
+        assert!(many.contains("min 10.0"));
+        assert!(many.contains("max 40.0"));
     }
 }

@@ -100,5 +100,6 @@ cargo test --features e2e,image,ext,screenrecord -- --test-threads=1
   for implemented parity additions and remaining feature-specific limitations.
 - The minicap live-frame path needs the legacy atx-agent (not served by `u2.jar`);
   prefer the native `start_recording`.
-- `ext/perf` charts (matplotlib) and the `ext/info` phone-model table are deferred.
-- `htmlreport` is an explicit recorder, not a monkeypatch.
+- `ext/perf` renders pure-Rust SVG/HTML charts (no matplotlib needed),
+  `ext/info` includes a compact model marketing-name lookup table, and
+  `htmlreport` exports `index.html` + `steps.json` as an explicit recorder.
