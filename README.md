@@ -4,8 +4,9 @@ Async Rust client for [uiautomator2](https://github.com/openatx/uiautomator2)
 Android UI automation. A port of the Python library, built on the
 [`adbutils-rs`](https://crates.io/crates/adbutils-rs) crate.
 
-Talks to an on-device HTTP/JSON-RPC server (`u2.jar`, launched via `app_process`)
-over a raw adb `tcp:` socket — no host-side port forward.
+Talks to an on-device HTTP/JSON-RPC server (`u2.apk`, launched via `app_process`
+with `com.github.uiautomator2.Console`) over a raw adb `tcp:` socket — no
+host-side port forward.
 
 ## Usage
 
@@ -26,7 +27,13 @@ async fn main() -> uiautomator2::Result<()> {
 
 - **Transport / server** (`jsonrpc`, `server`): HTTP/1.1 over the adb socket,
   JSON-RPC (`POST /jsonrpc/0`) with the same error dispatch as Python, MD5-gated
-  `u2.jar` push + `app_process` launch, `/ping` readiness, stop→start→retry recovery.
+  `u2.apk` push (`U2_APK_PATH` override supported) + `app_process` launch,
+  `/ping` readiness, configurable connect timeout, stop→start→retry recovery.
+- **Display & virtual displays** (`display`): `create_virtual_display`,
+  `resize_virtual_display`, `set_virtual_display_rotation`,
+  `release_virtual_display`, `set_display_ime_policy`, `get_display_ime_policy`,
+  `get_display_flags`, `is_display_focus_isolated`, `DisplayImePolicy`,
+  `VirtualDisplayOptions`, and `VIRTUAL_DISPLAY_FLAG_*` constants.
 - **Device** (`device`): `deviceInfo`, `window_size`, `click`/`double_click`/
   `long_click`/`swipe`/`swipe_points`/`drag`/`press`/`keyevent`, `screenshot`
   (base64 JPEG + adb fallback), `dump_hierarchy`, `screen_on/off`,
@@ -58,8 +65,11 @@ async fn main() -> uiautomator2::Result<()> {
 
 ## Assets
 
-`u2.jar` (v0.4.0) and `app-uiautomator.apk` (v2.4.0) are vendored under `assets/`
-and embedded via `include_bytes!`; both files must be present when building.
+The unified `u2.apk` (v0.5.8, matching `openatx/uiautomator2` `3.15.0` /
+tag `u2-0.5.8`) is vendored under `assets/` and embedded once via
+`include_bytes!` for both the JSON-RPC server (`server`) and the bundled
+`com.github.uiautomator2/.AdbKeyboard` IME (`input`). Set `U2_APK_PATH` at
+runtime to override the default on-device path (`/data/local/tmp/u2.apk`).
 
 ## Testing
 

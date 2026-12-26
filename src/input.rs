@@ -12,11 +12,10 @@ use regex::Regex;
 use crate::device::Device;
 use crate::errors::{Error, Result};
 use crate::selector::Selector;
+use crate::server::{U2_APK, U2_APK_VERSION};
 
-/// The bundled keyboard APK (v2.4.0).
-static IME_APK: &[u8] = include_bytes!("../assets/app-uiautomator.apk");
-
-const IME_ID: &str = "com.github.uiautomator/.AdbKeyboard";
+const IME_PACKAGE: &str = "com.github.uiautomator2";
+const IME_ID: &str = "com.github.uiautomator2/.AdbKeyboard";
 const ACTION_INPUT: &str = "ADB_KEYBOARD_INPUT_TEXT";
 const ACTION_CLEAR: &str = "ADB_KEYBOARD_CLEAR_TEXT";
 const ACTION_HIDE: &str = "ADB_KEYBOARD_HIDE";
@@ -71,7 +70,14 @@ impl Device {
             return Ok(());
         }
         let list = self.adb().shell(["ime", "list", "-s", "-a"]).await?;
-        if !list.contains(IME_ID) {
+        let installed_ver = self
+            .adb()
+            .app_info(IME_PACKAGE)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|i| i.version_name);
+        if !list.contains(IME_ID) || installed_ver.as_deref() != Some(U2_APK_VERSION) {
             self.setup_ime().await?;
         }
         self.adb().shell(["ime", "enable", IME_ID]).await?;
@@ -83,14 +89,24 @@ impl Device {
     }
 
     async fn setup_ime(&self) -> Result<()> {
-        // Write the embedded APK to a temp file and install it.
+        // Write the embedded unified u2.apk to a temp file and install it.
         let mut path = std::env::temp_dir();
         path.push(format!("u2-adbkeyboard-{}.apk", std::process::id()));
-        tokio::fs::write(&path, IME_APK).await?;
-        let res = self
+        tokio::fs::write(&path, U2_APK).await?;
+        let path_str = path.to_string_lossy().into_owned();
+        let res = match self
             .adb()
-            .install(&path.to_string_lossy(), true, true, &["-r", "-t"])
-            .await;
+            .install(&path_str, true, true, &["-r", "-t"])
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = self.adb().shell(["pm", "uninstall", IME_PACKAGE]).await;
+                self.adb()
+                    .install(&path_str, true, true, &["-r", "-t"])
+                    .await
+            }
+        };
         let _ = tokio::fs::remove_file(&path).await;
         res?;
         Ok(())

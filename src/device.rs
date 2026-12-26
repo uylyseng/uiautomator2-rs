@@ -2,11 +2,12 @@
 //! `_AppMixIn`), delegating to three backends: JSON-RPC (on-device server),
 //! `adb_device` (the `adbutils` handle), and `shell`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use adbutils::AdbDevice;
+use adbutils::{AdbDevice, RunningAppInfo};
 use image::RgbImage;
+use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::errors::{Error, Result};
@@ -17,7 +18,11 @@ use crate::settings::Settings;
 use crate::uiobject::UiObject;
 
 /// Our own on-device helper packages, never touched by bulk app operations.
-const OUR_APPS: [&str; 2] = ["com.github.uiautomator", "com.github.uiautomator.test"];
+const OUR_APPS: [&str; 3] = [
+    "com.github.uiautomator",
+    "com.github.uiautomator.test",
+    "com.github.uiautomator2",
+];
 
 /// A connected device with the uiautomator2 server running.
 #[derive(Clone)]
@@ -58,6 +63,17 @@ impl Device {
     /// Connect to a device and start the server (`connect_usb`).
     pub async fn connect(dev: AdbDevice, port: u16) -> Result<Self> {
         Ok(Self::new(Server::connect(dev, port).await?))
+    }
+
+    /// Connect to a device and start the server within `timeout`.
+    pub async fn connect_with_timeout(
+        dev: AdbDevice,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            Server::connect_with_timeout(dev, port, timeout).await?,
+        ))
     }
 
     /// The underlying adb device handle (`adb_device`).
@@ -394,8 +410,51 @@ impl Device {
     // ---- app management (delegates to adbutils) ------------------------------
 
     /// Foreground app info (`app_current`).
-    pub async fn app_current(&self) -> Result<adbutils::RunningAppInfo> {
+    ///
+    /// Prefers `dumpsys activity activities` (visible task on display 0), falls
+    /// back to `dumpsys window displays` (Android 15+ removed focus lines from
+    /// `dumpsys window windows`), and finally to `adbutils::AdbDevice::app_current`.
+    pub async fn app_current(&self) -> Result<RunningAppInfo> {
+        if let Ok(out) = self
+            .adb()
+            .shell(["dumpsys", "activity", "activities"])
+            .await
+        {
+            if let Some(info) = parse_foreground_app(&out, 0) {
+                return Ok(info);
+            }
+        }
+        if let Ok(out) = self.adb().shell(["dumpsys", "window", "displays"]).await {
+            if let Some(info) = parse_window_focus(&out, 0) {
+                return Ok(info);
+            }
+        }
         Ok(self.adb().app_current().await?)
+    }
+
+    /// Foreground app info on a specific display id.
+    /// Does not fall back to the primary display for non-zero `display_id`.
+    pub async fn app_current_on_display(&self, display_id: i64) -> Result<RunningAppInfo> {
+        if display_id == 0 {
+            return self.app_current().await;
+        }
+        if let Ok(out) = self
+            .adb()
+            .shell(["dumpsys", "activity", "activities"])
+            .await
+        {
+            if let Some(info) = parse_foreground_app(&out, display_id) {
+                return Ok(info);
+            }
+        }
+        if let Ok(out) = self.adb().shell(["dumpsys", "window", "displays"]).await {
+            if let Some(info) = parse_window_focus(&out, display_id) {
+                return Ok(info);
+            }
+        }
+        Err(Error::AppNotFound(format!(
+            "couldn't get focused app on display {display_id}"
+        )))
     }
 
     /// Start an app (`app_start`).
@@ -600,4 +659,226 @@ pub async fn connect_usb(serial: Option<&str>) -> Result<Device> {
         None => client.any_device().await?,
     };
     Device::connect(dev, DEFAULT_SERVER_PORT).await
+}
+
+/// Connect to a device and start the server, bounding setup and startup by `timeout`.
+pub async fn connect_usb_with_timeout(serial: Option<&str>, timeout: Duration) -> Result<Device> {
+    if timeout.is_zero() {
+        return Err(Error::Connect("connect timeout must be > 0".into()));
+    }
+    let fut = async {
+        let client = adbutils::AdbClient::default();
+        let dev = match serial {
+            Some(s) => client.device(s),
+            None => client.any_device().await?,
+        };
+        Device::connect_with_timeout(dev, DEFAULT_SERVER_PORT, timeout).await
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(Error::Connect(format!(
+            "connect timed out after {timeout:?}"
+        ))),
+    }
+}
+
+/// Split `output` into `(display_id, body)` sections matching `header_re` (group `id`).
+fn split_display_sections<'a>(output: &'a str, header_re: &Regex) -> Vec<(i64, &'a str)> {
+    let matches: Vec<_> = header_re.find_iter(output).collect();
+    let mut out = Vec::with_capacity(matches.len());
+    for (idx, m) in matches.iter().enumerate() {
+        let end = matches.get(idx + 1).map_or(output.len(), |n| n.start());
+        let id = header_re
+            .captures(m.as_str())
+            .and_then(|c| c.name("id"))
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(-1);
+        out.push((id, &output[m.end()..end]));
+    }
+    out
+}
+
+fn select_display_section<'a>(
+    output: &'a str,
+    header_re: &Regex,
+    target_display: i64,
+) -> Option<&'a str> {
+    let sections = split_display_sections(output, header_re);
+    if sections.is_empty() {
+        return (target_display == 0).then_some(output);
+    }
+    sections
+        .iter()
+        .find(|(id, _)| *id == target_display)
+        .map(|(_, body)| *body)
+}
+
+fn parse_resumed_activity(text: &str) -> Option<RunningAppInfo> {
+    static RESUMED_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[^a-zA-Z0-9_])(?:topResumedActivity=|mResumedActivity:|ResumedActivity:)[ \t]*ActivityRecord\{[ \t]*[0-9a-f]+[ \t]+(?:u-?\d+[ \t]+)?(?P<package>[^\s/]+)/(?P<activity>[^\s}]+)",
+        )
+        .unwrap()
+    });
+    static PROC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"app=ProcessRecord\{[ \t]*[0-9a-f]+[ \t]+(?P<pid>\d+):(?P<process>[^\s/]+)")
+            .unwrap()
+    });
+
+    let m = RESUMED_RE.captures(text)?;
+    let package = m.name("package")?.as_str().to_string();
+    let activity = m.name("activity")?.as_str().to_string();
+    let mut pid = 0i64;
+    let proc_prefix = format!("{package}:");
+    for cap in PROC_RE.captures_iter(text) {
+        let name = cap.name("process").map_or("", |x| x.as_str());
+        if name == package || name.starts_with(&proc_prefix) {
+            if let Some(p) = cap.name("pid").and_then(|x| x.as_str().parse::<i64>().ok()) {
+                pid = p;
+                break;
+            }
+        }
+    }
+    Some(RunningAppInfo {
+        package,
+        activity,
+        pid,
+    })
+}
+
+/// Parse the foreground app of `target_display` from `dumpsys activity activities`.
+pub(crate) fn parse_foreground_app(output: &str, target_display: i64) -> Option<RunningAppInfo> {
+    static DISPLAY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^Display #(?P<id>\d+) \(activities from top to bottom\):").unwrap()
+    });
+    static TASK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*\*?[ \t]*(?:Root)?Task\{").unwrap());
+    static HIDDEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvisible=false\b").unwrap());
+
+    let section = select_display_section(output, &DISPLAY_RE, target_display)?;
+    let mut split_iter = TASK_RE.split(section);
+    let preamble = split_iter.next().unwrap_or("");
+    let blocks: Vec<&str> = split_iter.collect();
+    if !blocks.is_empty() {
+        let headers: Vec<&str> = blocks
+            .iter()
+            .map(|b| b.split('\n').next().unwrap_or(""))
+            .collect();
+        let has_visibility = headers.iter().any(|h| h.contains("visible="));
+        if has_visibility {
+            let candidates: Vec<&str> = blocks
+                .iter()
+                .zip(headers.iter())
+                .filter(|(_, h)| !HIDDEN_RE.is_match(h))
+                .map(|(b, _)| *b)
+                .collect();
+            if candidates.is_empty() {
+                return None;
+            }
+            for block in &candidates {
+                if let Some(info) = parse_resumed_activity(block) {
+                    return Some(info);
+                }
+            }
+            let mut combined = String::from(preamble);
+            for block in candidates {
+                combined.push_str(block);
+            }
+            return parse_resumed_activity(&combined);
+        }
+        if let Some(info) = parse_resumed_activity(blocks[0]) {
+            return Some(info);
+        }
+    }
+    parse_resumed_activity(section)
+}
+
+/// Parse the focused app of `target_display` from `dumpsys window displays`.
+/// Works on Android 15+, where focus lines were removed from `dumpsys window windows`.
+pub(crate) fn parse_window_focus(output: &str, target_display: i64) -> Option<RunningAppInfo> {
+    static WIN_DISPLAY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*Display: mDisplayId=(?P<id>\d+)[^\n]*").unwrap());
+    static WIN_FOCUS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^[ \t]*mCurrentFocus=Window\{[ \t]*[0-9a-f]+[ \t]+(?:u-?\d+[ \t]+)?(?P<package>[^\s/}]+)/(?P<activity>[^\s}]+)\}",
+        )
+        .unwrap()
+    });
+    static FOCUSED_APP_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^[ \t]*mFocusedApp=[^\n]*?ActivityRecord\{[ \t]*[0-9a-f]+[ \t]+(?:u-?\d+[ \t]+)?(?P<package>[^\s/}]+)/(?P<activity>[^\s}]+)",
+        )
+        .unwrap()
+    });
+
+    let section = select_display_section(output, &WIN_DISPLAY_RE, target_display)?;
+    for re in [&*WIN_FOCUS_RE, &*FOCUSED_APP_RE] {
+        if let Some(m) = re.captures(section) {
+            return Some(RunningAppInfo {
+                package: m.name("package")?.as_str().to_string(),
+                activity: m.name("activity")?.as_str().to_string(),
+                pid: 0,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_foreground_app_prefers_primary_visible_task() {
+        let dump = r#"
+Display #2 (activities from top to bottom):
+  * Task{111 #2 type=standard visible=true}
+    topResumedActivity=ActivityRecord{aaaa u0 com.other.app/.MainActivity t2}
+    app=ProcessRecord{1234 9002:com.other.app/u0a101}
+Display #0 (activities from top to bottom):
+  * Task{222 #10 type=standard visible=false}
+    mResumedActivity: ActivityRecord{bbbb u0 com.hidden.app/.OldActivity t10}
+  * Task{333 #11 type=standard visible=true}
+    topResumedActivity=ActivityRecord{cccc u0 com.example.app/.HomeActivity t11}
+    app=ProcessRecord{5678 4321:com.example.app/u0a102}
+"#;
+        let info = parse_foreground_app(dump, 0).unwrap();
+        assert_eq!(info.package, "com.example.app");
+        assert_eq!(info.activity, ".HomeActivity");
+        assert_eq!(info.pid, 4321);
+
+        let vd = parse_foreground_app(dump, 2).unwrap();
+        assert_eq!(vd.package, "com.other.app");
+        assert_eq!(vd.pid, 9002);
+    }
+
+    #[test]
+    fn parse_foreground_app_returns_none_when_all_hidden() {
+        let dump = r#"
+Display #0 (activities from top to bottom):
+  * Task{222 #10 type=standard visible=false}
+    mResumedActivity: ActivityRecord{bbbb u0 com.hidden.app/.OldActivity t10}
+"#;
+        assert!(parse_foreground_app(dump, 0).is_none());
+    }
+
+    #[test]
+    fn parse_window_focus_handles_android15_displays_dump() {
+        let dump = r#"
+  Display: mDisplayId=2 (organized)
+    mCurrentFocus=Window{1a2b u0 com.vd.app/.VdActivity}
+  Display: mDisplayId=0 (organized)
+    mCurrentFocus=Window{3c4d u0 NotificationShade}
+    mFocusedApp=ActivityRecord{5e6f u0 com.android.settings/.Settings t12}
+"#;
+        let main = parse_window_focus(dump, 0).unwrap();
+        assert_eq!(main.package, "com.android.settings");
+        assert_eq!(main.activity, ".Settings");
+        assert_eq!(main.pid, 0);
+
+        let vd = parse_window_focus(dump, 2).unwrap();
+        assert_eq!(vd.package, "com.vd.app");
+        assert_eq!(vd.activity, ".VdActivity");
+        assert!(parse_window_focus(dump, 9).is_none());
+    }
 }

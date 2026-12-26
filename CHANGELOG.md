@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.0
+
+Upgrades the bundled device server/IME and ports `openatx/uiautomator2`
+`3.13.0–3.15.0` APIs:
+
+**Unified server & IME (`assets/u2.apk` `0.5.8`):**
+
+- Replaced legacy `assets/u2.jar` (`0.4.0`) and `assets/app-uiautomator.apk`
+  (`2.4.0`) with the single unified `assets/u2.apk` (`0.5.8`, shared between
+  `server` and `input`).
+- Switched `app_process` launch entry point to `com.github.uiautomator2.Console`
+  with single-quoted path escaping and `U2_APK_PATH` override support.
+- Updated `IME_ID` to `com.github.uiautomator2/.AdbKeyboard` with version check
+  and reinstall fallback; added `com.github.uiautomator2` to `OUR_APPS`.
+
+**`3.14.0` fixes:**
+
+- Added `connect_with_timeout`, `connect_usb_with_timeout`,
+  `connect_server_with_timeout`, `Device::connect_with_timeout`,
+  `Server::connect_with_timeout`, and `Server::start_with_timeout` (keeping
+  existing `connect`/`start` signatures with the 30 s default).
+- Updated `Device::app_current` to prefer `dumpsys activity activities`, fall
+  back to `dumpsys window displays` (Android 15+ removed focus lines from
+  `dumpsys window windows`), and finally `adbutils::AdbDevice::app_current`.
+- Added `Device::app_current_on_display(display_id)`.
+
+**Display & virtual display APIs (`display`):**
+
+- Added `DisplayImePolicy`, `VirtualDisplayOptions`,
+  `DISPLAY_FLAG_*`, `VIRTUAL_DISPLAY_FLAG_*`, `DEFAULT_VIRTUAL_DISPLAY_FLAGS`,
+  and `has_focus_isolation_flags`.
+- Added `Device` methods: `create_virtual_display`, `resize_virtual_display`,
+  `set_virtual_display_rotation`, `release_virtual_display`,
+  `set_display_ime_policy`, `get_display_ime_policy`, `get_display_flags`, and
+  `is_display_focus_isolated`.
+
+Verified with unit tests (`cargo test --all-features`) and clippy; real-device
+e2e verification pending an attached Android device.
+
 ## 0.1.2
 
 Closes the remaining API parity gaps with `uiautomator2-python` — thin wrappers

@@ -5,6 +5,7 @@
 //! the transport ([`jsonrpc`]) and on-device server lifecycle ([`server::Server`]).
 
 pub mod device;
+pub mod display;
 pub mod errors;
 #[cfg(feature = "ext")]
 pub mod ext;
@@ -27,7 +28,20 @@ pub mod watcher;
 #[cfg(feature = "xpath")]
 pub mod xpath;
 
-pub use device::{connect_usb, Device};
+pub use device::{connect_usb, connect_usb_with_timeout, Device};
+pub use display::{
+    DisplayImePolicy, VirtualDisplayOptions, DEFAULT_VIRTUAL_DISPLAY_FLAGS, DISPLAY_FLAG_OWN_FOCUS,
+    DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED, DISPLAY_FLAG_TRUSTED,
+    VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTENT_MODE_SWITCH, VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED,
+    VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, VIRTUAL_DISPLAY_FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD,
+    VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL, VIRTUAL_DISPLAY_FLAG_DEVICE_DISPLAY_GROUP,
+    VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY, VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP,
+    VIRTUAL_DISPLAY_FLAG_OWN_FOCUS, VIRTUAL_DISPLAY_FLAG_PRESENTATION, VIRTUAL_DISPLAY_FLAG_PUBLIC,
+    VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT, VIRTUAL_DISPLAY_FLAG_SECURE,
+    VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS,
+    VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED, VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
+    VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED, VIRTUAL_DISPLAY_FLAG_TRUSTED,
+};
 pub use errors::{Error, Result};
 #[cfg(feature = "input")]
 pub use input::EditorAction;
@@ -48,8 +62,25 @@ pub async fn connect(serial: Option<&str>) -> Result<Device> {
     connect_usb(serial).await
 }
 
+/// Connect to a device and start the server within `timeout`.
+pub async fn connect_with_timeout(
+    serial: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Device> {
+    connect_usb_with_timeout(serial, timeout).await
+}
+
 /// Provision and start the raw server manager on `dev` (lower-level than
 /// [`connect`]; most users want [`connect`]/[`Device`]).
 pub async fn connect_server(dev: AdbDevice, port: u16) -> Result<Server> {
     Server::connect(dev, port).await
+}
+
+/// Provision and start the raw server manager on `dev` within `timeout`.
+pub async fn connect_server_with_timeout(
+    dev: AdbDevice,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<Server> {
+    Server::connect_with_timeout(dev, port, timeout).await
 }
