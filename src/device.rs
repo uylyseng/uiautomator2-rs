@@ -24,11 +24,13 @@ const OUR_APPS: [&str; 3] = [
     "com.github.uiautomator2",
 ];
 
-/// A connected device with the uiautomator2 server running.
+/// A connected device (optionally scoped to a specific display id) with the
+/// uiautomator2 server running.
 #[derive(Clone)]
 pub struct Device {
     server: Arc<Server>,
     settings: Arc<Mutex<Settings>>,
+    display_id: i64,
 }
 
 impl Device {
@@ -37,7 +39,28 @@ impl Device {
         Self {
             server: Arc::new(server),
             settings: Arc::new(Mutex::new(Settings::default())),
+            display_id: 0,
         }
+    }
+
+    /// Return a handle sharing this connection and settings, scoped to `display_id`.
+    /// Mirrors `d.display(display_id)`.
+    pub fn display(&self, display_id: i64) -> Result<Self> {
+        if display_id < 0 {
+            return Err(Error::RpcInvalid(format!(
+                "display_id must be >= 0, got {display_id}"
+            )));
+        }
+        Ok(Self {
+            server: self.server.clone(),
+            settings: self.settings.clone(),
+            display_id,
+        })
+    }
+
+    /// The display id this handle targets (`0` for the primary display).
+    pub fn display_id(&self) -> i64 {
+        self.display_id
     }
 
     /// The default wait timeout (`settings.wait_timeout`).
@@ -111,10 +134,22 @@ impl Device {
         self.jsonrpc("deviceInfo", json!([])).await
     }
 
-    /// Screen size in pixels (`window_size`), via adb.
+    /// Screen size in pixels (`window_size`). Uses adb for display 0, or
+    /// `getDisplays()` when scoped to a secondary display.
     pub async fn window_size(&self) -> Result<(u32, u32)> {
-        let ws = self.adb().window_size(None).await?;
-        Ok((ws.width, ws.height))
+        if self.display_id == 0 {
+            let ws = self.adb().window_size(None).await?;
+            return Ok((ws.width, ws.height));
+        }
+        let displays = self.displays().await?;
+        displays
+            .into_iter()
+            .find(|d| d.id == self.display_id)
+            .map(|d| (d.width, d.height))
+            .ok_or_else(|| Error::RpcUnknown {
+                message: format!("display {} not found", self.display_id),
+                data: None,
+            })
     }
 
     /// Convert possibly-fractional coords to absolute pixels (`pos_rel2abs`):
@@ -138,24 +173,29 @@ impl Device {
     /// Tap at (x, y) (`click`). Coords `< 1.0` are screen fractions.
     pub async fn click(&self, x: f64, y: f64) -> Result<()> {
         let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc("click", json!([ax, ay])).await?;
+        self.jsonrpc("click", click_params(ax, ay, None, self.display_id))
+            .await?;
         Ok(())
     }
 
     /// Double tap (`double_click`).
     pub async fn double_click(&self, x: f64, y: f64, duration: f64) -> Result<()> {
         let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc("touchDown", json!([ax, ay])).await?;
+        self.jsonrpc("touchDown", inject_touch_params(0, ax, ay, self.display_id))
+            .await?;
         tokio::time::sleep(Duration::from_secs_f64(duration)).await;
-        self.jsonrpc("touchUp", json!([ax, ay])).await?;
-        self.jsonrpc("click", json!([ax, ay])).await?;
+        self.jsonrpc("touchUp", inject_touch_params(1, ax, ay, self.display_id))
+            .await?;
+        self.jsonrpc("click", click_params(ax, ay, None, self.display_id))
+            .await?;
         Ok(())
     }
 
     /// Long press at (x, y) for `duration` seconds (`long_click`).
     pub async fn long_click(&self, x: f64, y: f64, duration: f64) -> Result<()> {
         let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc("click", json!([ax, ay, (duration * 1000.0) as i64]))
+        let ms = (duration * 1000.0) as i64;
+        self.jsonrpc("click", click_params(ax, ay, Some(ms), self.display_id))
             .await?;
         Ok(())
     }
@@ -175,8 +215,11 @@ impl Device {
         let steps = duration
             .map(|d| (d * 200.0) as i64)
             .unwrap_or(SCROLL_STEPS as i64);
-        self.jsonrpc("swipe", json!([afx, afy, atx, aty, steps]))
-            .await?;
+        self.jsonrpc(
+            "swipe",
+            swipe_params(afx, afy, atx, aty, steps, self.display_id),
+        )
+        .await?;
         Ok(())
     }
 
@@ -184,9 +227,10 @@ impl Device {
     pub async fn drag(&self, sx: f64, sy: f64, ex: f64, ey: f64, duration: f64) -> Result<()> {
         let (asx, asy) = self.abs_pos(sx, sy).await?;
         let (aex, aey) = self.abs_pos(ex, ey).await?;
+        let steps = (duration * 200.0) as i64;
         self.jsonrpc(
             "drag",
-            json!([asx, asy, aex, aey, (duration * 200.0) as i64]),
+            swipe_params(asx, asy, aex, aey, steps, self.display_id),
         )
         .await?;
         Ok(())
@@ -196,26 +240,57 @@ impl Device {
     pub async fn swipe_points(&self, points: &[(i64, i64)], duration: f64) -> Result<()> {
         let flat: Vec<i64> = points.iter().flat_map(|&(x, y)| [x, y]).collect();
         let steps = (duration * 200.0) as i64;
-        self.jsonrpc("swipePoints", json!([flat, steps])).await?;
+        let params = if self.display_id == 0 {
+            json!([flat, steps])
+        } else {
+            json!([flat, steps, self.display_id])
+        };
+        self.jsonrpc("swipePoints", params).await?;
         Ok(())
     }
 
     /// Press a key code (`press`, int form → `pressKeyCode`).
     pub async fn press_code(&self, key_code: i64) -> Result<()> {
-        self.jsonrpc("pressKeyCode", json!([key_code])).await?;
+        let params = if self.display_id == 0 {
+            json!([key_code])
+        } else {
+            json!([key_code, 0, self.display_id])
+        };
+        self.jsonrpc("pressKeyCode", params).await?;
         Ok(())
     }
 
     /// Press a named key (`press`, str form → `pressKey`, e.g. `"home"`, `"back"`).
     pub async fn press(&self, key: &str) -> Result<()> {
-        self.jsonrpc("pressKey", json!([key])).await?;
+        let params = if self.display_id == 0 {
+            json!([key])
+        } else {
+            json!([key, self.display_id])
+        };
+        self.jsonrpc("pressKey", params).await?;
         Ok(())
     }
 
-    /// `input keyevent <v>` via adb shell (`keyevent`).
+    /// `input keyevent <v>` via adb shell on display 0, or targeted `pressKey`
+    /// on secondary displays (matching `openatx/uiautomator2` `3.14+`).
     pub async fn keyevent(&self, v: &str) -> Result<()> {
-        self.adb().keyevent(v).await?;
+        if self.display_id == 0 {
+            self.adb().keyevent(v).await?;
+        } else {
+            let key = v.to_ascii_lowercase();
+            self.jsonrpc("pressKey", json!([key, self.display_id]))
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Type text using directed key events instead of switching the IME (`sendText`).
+    /// Especially useful on secondary/virtual displays (Android 13+).
+    pub async fn send_text(&self, text: &str) -> Result<bool> {
+        let v = self
+            .jsonrpc("sendText", json!([text, self.display_id]))
+            .await?;
+        Ok(v.as_bool().unwrap_or(false))
     }
 
     /// Inject a low-level touch DOWN at (x, y) (`touch.down`).
@@ -233,11 +308,14 @@ impl Device {
         self.inject_touch(1, x, y).await
     }
 
-    /// `injectInputEvent(action, x, y, 0)` — DOWN=0, UP=1, MOVE=2.
+    /// `injectInputEvent(action, x, y, 0[, display_id])` — DOWN=0, UP=1, MOVE=2.
     async fn inject_touch(&self, action: i64, x: f64, y: f64) -> Result<()> {
         let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc("injectInputEvent", json!([action, ax, ay, 0]))
-            .await?;
+        self.jsonrpc(
+            "injectInputEvent",
+            inject_touch_params(action, ax, ay, self.display_id),
+        )
+        .await?;
         Ok(())
     }
 
@@ -261,8 +339,15 @@ impl Device {
 
     // ---- screen --------------------------------------------------------------
 
-    /// Screenshot (`takeScreenshot`, base64 JPEG), falling back to adb screencap.
+    /// Screenshot (`takeScreenshot`, base64 JPEG on display 0 with adb fallback;
+    /// `adb screencap -d <display_id>` on secondary displays).
     pub async fn screenshot(&self) -> Result<RgbImage> {
+        if self.display_id != 0 {
+            return Ok(self
+                .adb()
+                .screenshot(Some(self.display_id as i32), true)
+                .await?);
+        }
         match self.jsonrpc("takeScreenshot", json!([1, 80])).await {
             Ok(Value::String(b64)) => {
                 use base64::Engine;
@@ -281,10 +366,13 @@ impl Device {
 
     /// Dump the window hierarchy XML (`dumpWindowHierarchy`), retried 3× on empty.
     pub async fn dump_hierarchy(&self, compressed: bool, max_depth: i64) -> Result<String> {
+        let params = if self.display_id == 0 {
+            json!([compressed, max_depth])
+        } else {
+            json!([compressed, max_depth, false, self.display_id])
+        };
         for _ in 0..3 {
-            let v = self
-                .jsonrpc("dumpWindowHierarchy", json!([compressed, max_depth]))
-                .await?;
+            let v = self.jsonrpc("dumpWindowHierarchy", params.clone()).await?;
             if let Some(s) = v.as_str() {
                 if !s.is_empty() {
                     return Ok(s.to_string());
@@ -411,10 +499,14 @@ impl Device {
 
     /// Foreground app info (`app_current`).
     ///
-    /// Prefers `dumpsys activity activities` (visible task on display 0), falls
-    /// back to `dumpsys window displays` (Android 15+ removed focus lines from
+    /// On display 0: prefers `dumpsys activity activities`, falls back to
+    /// `dumpsys window displays` (Android 15+ removed focus lines from
     /// `dumpsys window windows`), and finally to `adbutils::AdbDevice::app_current`.
+    /// On secondary displays, delegates to [`Device::app_current_on_display`].
     pub async fn app_current(&self) -> Result<RunningAppInfo> {
+        if self.display_id != 0 {
+            return self.app_current_on_display(self.display_id).await;
+        }
         if let Ok(out) = self
             .adb()
             .shell(["dumpsys", "activity", "activities"])
@@ -436,7 +528,21 @@ impl Device {
     /// Does not fall back to the primary display for non-zero `display_id`.
     pub async fn app_current_on_display(&self, display_id: i64) -> Result<RunningAppInfo> {
         if display_id == 0 {
-            return self.app_current().await;
+            if let Ok(out) = self
+                .adb()
+                .shell(["dumpsys", "activity", "activities"])
+                .await
+            {
+                if let Some(info) = parse_foreground_app(&out, 0) {
+                    return Ok(info);
+                }
+            }
+            if let Ok(out) = self.adb().shell(["dumpsys", "window", "displays"]).await {
+                if let Some(info) = parse_window_focus(&out, 0) {
+                    return Ok(info);
+                }
+            }
+            return Ok(self.adb().app_current().await?);
         }
         if let Ok(out) = self
             .adb()
@@ -457,9 +563,31 @@ impl Device {
         )))
     }
 
-    /// Start an app (`app_start`).
+    /// Start an app (`app_start`). When scoped to a secondary display, launches
+    /// via `am start --display <id>` because `monkey` cannot target a display.
     pub async fn app_start(&self, package_name: &str, activity: Option<&str>) -> Result<()> {
-        self.adb().app_start(package_name, activity).await?;
+        if self.display_id == 0 {
+            self.adb().app_start(package_name, activity).await?;
+            return Ok(());
+        }
+        let disp = self.display_id.to_string();
+        let mut args = vec![
+            "am".to_string(),
+            "start".to_string(),
+            "-a".to_string(),
+            "android.intent.action.MAIN".to_string(),
+            "-c".to_string(),
+            "android.intent.category.LAUNCHER".to_string(),
+            "--display".to_string(),
+            disp,
+        ];
+        if let Some(act) = activity {
+            args.push("-n".to_string());
+            args.push(format!("{package_name}/{act}"));
+        } else {
+            args.push(package_name.to_string());
+        }
+        self.adb().shell(args).await?;
         Ok(())
     }
 
@@ -642,11 +770,68 @@ impl Device {
         Ok(())
     }
 
+    // ---- shell / file transfer -----------------------------------------------
+
+    /// Run an adb shell command (`shell`).
+    pub async fn shell(&self, cmd: impl Into<adbutils::utils::CmdArgs>) -> Result<String> {
+        Ok(self.adb().shell(cmd).await?)
+    }
+
+    /// Push a local file to `dst` on the device with POSIX `mode` (e.g. `0o644`)
+    /// (`push`).
+    pub async fn push(
+        &self,
+        src: impl AsRef<std::path::Path>,
+        dst: &str,
+        mode: u32,
+    ) -> Result<u64> {
+        Ok(self
+            .adb()
+            .sync()
+            .push(src.as_ref(), dst, mode, true)
+            .await?)
+    }
+
+    /// Pull a remote file or directory from the device to `dst` (`pull`).
+    pub async fn pull(&self, src: &str, dst: impl AsRef<std::path::Path>) -> Result<u64> {
+        Ok(self.adb().sync().pull(src, dst.as_ref(), true).await?)
+    }
+
     // ---- selector entry point ------------------------------------------------
 
     /// Build a [`UiObject`] from a selector (`d(**kwargs)` / `d.__call__`).
-    pub fn find(&self, selector: Selector) -> UiObject {
+    /// When this handle is scoped to a secondary display, automatically sets
+    /// `displayId` on the selector unless already specified.
+    pub fn find(&self, mut selector: Selector) -> UiObject {
+        if self.display_id != 0 && !selector.has_display_id() {
+            selector = selector.display_id(self.display_id);
+        }
         UiObject::new(self.clone(), selector)
+    }
+}
+
+fn click_params(x: i64, y: i64, duration_ms: Option<i64>, display_id: i64) -> Value {
+    match (duration_ms, display_id) {
+        (None, 0) => json!([x, y]),
+        (Some(ms), 0) => json!([x, y, ms]),
+        (None, d) => json!([x, y, 100, d]),
+        (Some(ms), d) => json!([x, y, ms, d]),
+    }
+}
+
+fn swipe_params(fx: i64, fy: i64, tx: i64, ty: i64, steps: i64, display_id: i64) -> Value {
+    if display_id == 0 {
+        json!([fx, fy, tx, ty, steps])
+    } else {
+        json!([fx, fy, tx, ty, steps, display_id])
+    }
+}
+
+fn inject_touch_params(action: i64, x: i64, y: i64, display_id: i64) -> Value {
+    if display_id == 0 {
+        json!([action, x, y, 0])
+    } else {
+        json!([action, x, y, 0, display_id])
     }
 }
 
@@ -880,5 +1065,17 @@ Display #0 (activities from top to bottom):
         assert_eq!(vd.package, "com.vd.app");
         assert_eq!(vd.activity, ".VdActivity");
         assert!(parse_window_focus(dump, 9).is_none());
+    }
+
+    #[test]
+    fn display_scoped_rpc_params_keep_display_zero_unchanged() {
+        assert_eq!(click_params(10, 20, None, 0), json!([10, 20]));
+        assert_eq!(click_params(10, 20, Some(500), 0), json!([10, 20, 500]));
+        assert_eq!(click_params(10, 20, None, 5), json!([10, 20, 100, 5]));
+        assert_eq!(click_params(10, 20, Some(500), 5), json!([10, 20, 500, 5]));
+        assert_eq!(swipe_params(1, 2, 3, 4, 55, 0), json!([1, 2, 3, 4, 55]));
+        assert_eq!(swipe_params(1, 2, 3, 4, 55, 5), json!([1, 2, 3, 4, 55, 5]));
+        assert_eq!(inject_touch_params(0, 10, 20, 0), json!([0, 10, 20, 0]));
+        assert_eq!(inject_touch_params(0, 10, 20, 5), json!([0, 10, 20, 0, 5]));
     }
 }

@@ -367,6 +367,36 @@ impl XPathSelector {
             .ok_or_else(|| Error::XPathElementNotFound(self.raw.clone()))?;
         Ok(el.text().to_string())
     }
+
+    /// Wait for the matched element, then swipe inside its bounds (`el.swipe`).
+    /// `scale` is the fraction of the element box covered (e.g. `0.8`).
+    pub async fn swipe(
+        &self,
+        direction: crate::proto::Direction,
+        scale: f64,
+        timeout: f64,
+    ) -> Result<()> {
+        let el = self
+            .wait(timeout)
+            .await?
+            .ok_or_else(|| Error::XPathElementNotFound(self.raw.clone()))?;
+        let bounds = el
+            .bounds()
+            .ok_or_else(|| Error::XPathElementNotFound("element has no bounds".into()))?;
+        let (from, to) = crate::swipe::swipe_box_coords(direction, scale, bounds);
+        self.device
+            .swipe(from.0 as f64, from.1 as f64, to.0 as f64, to.1 as f64, None)
+            .await
+    }
+
+    /// Swipe inside the matched element and return whether the hierarchy changed
+    /// (`el.scroll`).
+    pub async fn scroll(&self, direction: crate::proto::Direction, timeout: f64) -> Result<bool> {
+        let before = self.device.dump_hierarchy(false, 50).await?;
+        self.swipe(direction, 0.8, timeout).await?;
+        let after = self.device.dump_hierarchy(false, 50).await?;
+        Ok(before != after)
+    }
 }
 
 impl Device {

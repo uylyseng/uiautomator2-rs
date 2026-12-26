@@ -85,6 +85,28 @@ impl DisplayImePolicy {
     }
 }
 
+/// Basic display geometry returned by `getDisplays` (`Device::displays`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub id: i64,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn parse_displays(v: &Value) -> Vec<DisplayInfo> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some(DisplayInfo {
+                id: item.get("id")?.as_i64()?,
+                width: item.get("width")?.as_u64()? as u32,
+                height: item.get("height")?.as_u64()? as u32,
+            })
+        })
+        .collect()
+}
+
 /// Configuration for [`Device::create_virtual_display`].
 #[derive(Debug, Clone)]
 pub struct VirtualDisplayOptions {
@@ -209,6 +231,12 @@ pub fn has_focus_isolation_flags(flags: i64) -> bool {
 }
 
 impl Device {
+    /// List active displays (`getDisplays`).
+    pub async fn displays(&self) -> Result<Vec<DisplayInfo>> {
+        let v = self.jsonrpc("getDisplays", json!([])).await?;
+        Ok(parse_displays(&v))
+    }
+
     /// Read the raw `Display.getFlags()` bitmask of a display (`getDisplayFlags`).
     /// Returns `-1` when the display is unknown or the platform does not expose flags.
     pub async fn get_display_flags(&self, display_id: i64) -> Result<i64> {
@@ -411,6 +439,30 @@ mod tests {
                 | (1 << 14)
                 | (1 << 15)
                 | (1 << 16)
+        );
+    }
+
+    #[test]
+    fn parse_displays_extracts_valid_entries() {
+        let v = json!([
+            {"id": 0, "width": 1080, "height": 2400},
+            {"id": 5, "width": 720, "height": 1280},
+            {"id": 9}
+        ]);
+        assert_eq!(
+            parse_displays(&v),
+            vec![
+                DisplayInfo {
+                    id: 0,
+                    width: 1080,
+                    height: 2400
+                },
+                DisplayInfo {
+                    id: 5,
+                    width: 720,
+                    height: 1280
+                },
+            ]
         );
     }
 }

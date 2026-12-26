@@ -178,6 +178,19 @@ impl Selector {
         self.set("instance", json!(i));
         self
     }
+
+    /// Scope the selector to a specific display id (mask `0` — not a native
+    /// `UiSelector` field, interpreted by `u2.apk` `0.5.x`).
+    pub fn display_id(mut self, display_id: i64) -> Self {
+        self.fields
+            .insert("displayId".to_string(), json!(display_id));
+        self
+    }
+
+    /// Whether this selector already specifies a `displayId`.
+    pub fn has_display_id(&self) -> bool {
+        self.fields.contains_key("displayId")
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +224,14 @@ mod tests {
     fn resource_id_mask() {
         let v = Selector::new().resource_id("android:id/button1").to_value();
         assert_eq!(v["mask"], json!(0x200000));
+    }
+
+    #[test]
+    fn display_id_keeps_mask_unchanged() {
+        let sel = Selector::new().text("Login").display_id(5);
+        assert!(sel.has_display_id());
+        let v = sel.to_value();
+        assert_eq!(v["displayId"], json!(5));
+        assert_eq!(v["mask"], json!(0x01));
     }
 }

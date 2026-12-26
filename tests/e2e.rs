@@ -378,7 +378,7 @@ async fn ime_install_and_enable_then_restore() {
     let _ = d.set_input_ime(true).await;
     let list = d.adb().shell(["ime", "list", "-s", "-a"]).await.unwrap();
     assert!(
-        list.contains("com.github.uiautomator/.AdbKeyboard"),
+        list.contains("com.github.uiautomator2/.AdbKeyboard"),
         "AdbKeyboard should be installed+listed, got: {list}"
     );
     // Restore the device's original IME so we don't leave it changed.
@@ -461,6 +461,12 @@ async fn uiobject_gesture_and_click_gone() {
 async fn session_open_restart_and_close() {
     let d = dev().await;
     d.app_start("com.android.settings", None).await.unwrap();
+    assert!(
+        d.app_wait("com.android.settings", 10.0, false)
+            .await
+            .unwrap()
+            > 0
+    );
 
     let mut session = uiautomator2::Session::open(d, "com.android.settings", true)
         .await
@@ -471,6 +477,61 @@ async fn session_open_restart_and_close() {
     session.restart().await.unwrap();
     session.check_alive().await.unwrap();
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn virtual_display_lifecycle_and_scoping() {
+    use uiautomator2::{
+        DisplayImePolicy, VirtualDisplayOptions, VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
+        VIRTUAL_DISPLAY_FLAG_PUBLIC, VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
+    };
+
+    let d = dev().await;
+    let displays = d.displays().await.unwrap();
+    assert!(
+        displays.iter().any(|info| info.id == 0),
+        "expected primary display 0 in {displays:?}"
+    );
+
+    // Non-trusted flags so standard adb shell (uid=2000) works without ADD_TRUSTED_DISPLAY.
+    let opts = VirtualDisplayOptions::new("u2rs_e2e")
+        .size(720, 1280)
+        .dpi(240)
+        .flags(
+            VIRTUAL_DISPLAY_FLAG_PUBLIC
+                | VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                | VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
+        )
+        .ime_policy(None);
+    let vd_id = d.create_virtual_display(opts).await.unwrap();
+    assert!(vd_id > 0, "expected virtual display id > 0, got {vd_id}");
+
+    // Always clean up even if an assertion fails.
+    let res: uiautomator2::Result<()> = async {
+        let vd = d.display(vd_id)?;
+        let (w, h) = vd.window_size().await?;
+        assert_eq!((w, h), (720, 1280));
+
+        let _policy = vd.get_display_ime_policy(vd_id).await?;
+        let _set_ok = vd
+            .set_display_ime_policy(vd_id, DisplayImePolicy::Hide)
+            .await?;
+        let _flags = vd.get_display_flags(vd_id).await?;
+        let _isolated = vd.is_display_focus_isolated(vd_id).await?;
+
+        assert!(d.resize_virtual_display(vd_id, 640, 1136, 220).await?);
+        let _rot_ok = d.set_virtual_display_rotation(vd_id, 1).await?;
+
+        let shot = vd.screenshot().await?;
+        assert!(shot.width() > 0 && shot.height() > 0);
+        let _shell_out = d.shell(["echo", "u2rs_ok"]).await?;
+        Ok(())
+    }
+    .await;
+
+    let released = d.release_virtual_display(vd_id).await.unwrap();
+    assert!(released, "failed to release virtual display {vd_id}");
+    res.unwrap();
 }
 
 #[tokio::test]

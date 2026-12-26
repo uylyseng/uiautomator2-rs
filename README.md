@@ -29,10 +29,13 @@ async fn main() -> uiautomator2::Result<()> {
   JSON-RPC (`POST /jsonrpc/0`) with the same error dispatch as Python, MD5-gated
   `u2.apk` push (`U2_APK_PATH` override supported) + `app_process` launch,
   `/ping` readiness, configurable connect timeout, stop→start→retry recovery.
-- **Display & virtual displays** (`display`): `create_virtual_display`,
-  `resize_virtual_display`, `set_virtual_display_rotation`,
-  `release_virtual_display`, `set_display_ime_policy`, `get_display_ime_policy`,
-  `get_display_flags`, `is_display_focus_isolated`, `DisplayImePolicy`,
+- **Display & virtual displays** (`display`): `Device::display(id)` scoping
+  (routes gestures, `window_size`, `screenshot`, `dump_hierarchy`, `app_start`,
+  `app_current`, `find`, keys, and `send_text` to the target display),
+  `displays`, `create_virtual_display`, `resize_virtual_display`,
+  `set_virtual_display_rotation`, `release_virtual_display`,
+  `set_display_ime_policy`, `get_display_ime_policy`, `get_display_flags`,
+  `is_display_focus_isolated`, `DisplayImePolicy`, `DisplayInfo`,
   `VirtualDisplayOptions`, and `VIRTUAL_DISPLAY_FLAG_*` constants.
 - **Device** (`device`): `deviceInfo`, `window_size`, `click`/`double_click`/
   `long_click`/`swipe`/`swipe_points`/`drag`/`press`/`keyevent`, `screenshot`
@@ -60,8 +63,9 @@ async fn main() -> uiautomator2::Result<()> {
 
 ## Features
 
-`default = ["xpath", "input"]`. Optional: `image`, `screenrecord`, `ext`, and
-`e2e` (device tests). Enable everything with `--all-features`.
+`default = ["xpath", "input"]`. Optional: `image`, `screenrecord`, `ext`,
+`cli` (builds the `u2` binary with `init`/`purge`/`current`/`screenshot`/`install`/`uninstall`),
+and `e2e` (device tests). Enable everything with `--all-features`.
 
 ## Assets
 

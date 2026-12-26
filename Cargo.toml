@@ -27,7 +27,13 @@ input = []
 image = ["dep:imageproc"]
 screenrecord = ["dep:tokio-tungstenite", "dep:futures-core", "dep:futures-util", "dep:async-stream"]
 ext = []
+cli = []
 e2e = []
+
+[[bin]]
+name = "u2"
+path = "src/bin/u2.rs"
+required-features = ["cli"]
 
 [dependencies]
 adbutils = { version = "0.1", package = "adbutils-rs", default-features = false, features = ["image", "apk", "screenrecord"] }

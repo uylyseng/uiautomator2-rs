@@ -28,13 +28,25 @@ Upgrades the bundled device server/IME and ports `openatx/uiautomator2`
 
 **Display & virtual display APIs (`display`):**
 
-- Added `DisplayImePolicy`, `VirtualDisplayOptions`,
+- Added `DisplayImePolicy`, `DisplayInfo`, `VirtualDisplayOptions`,
   `DISPLAY_FLAG_*`, `VIRTUAL_DISPLAY_FLAG_*`, `DEFAULT_VIRTUAL_DISPLAY_FLAGS`,
   and `has_focus_isolation_flags`.
-- Added `Device` methods: `create_virtual_display`, `resize_virtual_display`,
+- Added `Device` methods: `displays`, `display(id)` (multi-display scoping
+  across gestures, `window_size`, `screenshot`, `dump_hierarchy`, `app_start`,
+  `app_current`, `find`, keys, and `send_text`), `send_text`,
+  `create_virtual_display`, `resize_virtual_display`,
   `set_virtual_display_rotation`, `release_virtual_display`,
   `set_display_ime_policy`, `get_display_ime_policy`, `get_display_flags`, and
   `is_display_focus_isolated`.
+- Added `Selector::display_id` / `has_display_id` (mask `0`, keeping display 0
+  payloads byte-identical).
+
+**Helpers, XPath gestures & optional CLI:**
+
+- Added `Device::shell`, `Device::push`, and `Device::pull`.
+- Added `XPathSelector::swipe` and `XPathSelector::scroll`.
+- Added optional `cli` feature building `u2` (`init`, `purge`, `current`,
+  `screenshot`, `install`, `uninstall`).
 
 Verified with unit tests (`cargo test --all-features`) and clippy; real-device
 e2e verification pending an attached Android device.
