@@ -38,23 +38,24 @@ enum Pending {
     Call(Arc<dyn Fn() + Send + Sync>),
 }
 
+/// Shared watcher state owned by [`Device`] so repeated `d.watcher()` calls see the same rules.
+#[derive(Default)]
+pub(crate) struct WatcherState {
+    registrations: Mutex<Vec<Registration>>,
+    running: AtomicBool,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
 /// Manages background watchers for a device (`Watcher`).
 #[derive(Clone)]
 pub struct Watcher {
     device: Device,
-    registrations: Arc<Mutex<Vec<Registration>>>,
-    running: Arc<AtomicBool>,
-    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    state: Arc<WatcherState>,
 }
 
 impl Watcher {
-    pub(crate) fn new(device: Device) -> Self {
-        Self {
-            device,
-            registrations: Arc::new(Mutex::new(Vec::new())),
-            running: Arc::new(AtomicBool::new(false)),
-            task: Arc::new(Mutex::new(None)),
-        }
+    pub(crate) fn new(device: Device, state: Arc<WatcherState>) -> Self {
+        Self { device, state }
     }
 
     /// Begin a watcher registration keyed by `name` (`when`).
@@ -67,12 +68,13 @@ impl Watcher {
     }
 
     fn register(&self, reg: Registration) {
-        self.registrations.lock().unwrap().push(reg);
+        self.state.registrations.lock().unwrap().push(reg);
     }
 
     /// Remove a watcher by name (`remove`).
     pub fn remove(&self, name: &str) {
-        self.registrations
+        self.state
+            .registrations
             .lock()
             .unwrap()
             .retain(|r| r.name != name);
@@ -81,8 +83,9 @@ impl Watcher {
     /// Run one polling pass, firing any watcher whose xpaths all match
     /// (`run`). Returns whether anything fired.
     pub async fn run(&self) -> Result<bool> {
-        let xml = self.device.dump_hierarchy(false, 50).await?;
-        let regs = self.registrations.lock().unwrap().clone();
+        let max_depth = self.device.settings().max_depth;
+        let xml = self.device.dump_hierarchy(false, max_depth).await?;
+        let regs = self.state.registrations.lock().unwrap().clone();
 
         // Resolve every action while the (non-Send) parsed source is alive, then
         // drop it before performing the async device operations.
@@ -91,22 +94,29 @@ impl Watcher {
             let mut pending = Vec::new();
             for reg in &regs {
                 let mut all_match = true;
+                let mut last_matches = Vec::new();
                 for xp in &reg.xpaths {
-                    if source.query(xp)?.is_empty() {
+                    let hits = source.query(xp)?;
+                    if hits.is_empty() {
                         all_match = false;
                         break;
                     }
+                    last_matches = hits;
                 }
                 if !all_match {
                     continue;
                 }
                 match &reg.action {
                     Action::Click(xp) => {
-                        let coord = source
-                            .query(xp)?
-                            .into_iter()
-                            .next()
-                            .and_then(|e| e.center());
+                        let coord = if reg.xpaths.last() == Some(xp) {
+                            last_matches.into_iter().next().and_then(|e| e.center())
+                        } else {
+                            source
+                                .query(xp)?
+                                .into_iter()
+                                .next()
+                                .and_then(|e| e.center())
+                        };
                         if let Some((x, y)) = coord {
                             pending.push(Pending::Click(x, y));
                         }
@@ -131,34 +141,34 @@ impl Watcher {
 
     /// Start polling in the background every `interval` (`start`).
     pub fn start(&self, interval: Duration) {
-        if self.running.swap(true, Ordering::SeqCst) {
+        if self.state.running.swap(true, Ordering::SeqCst) {
             return; // already running
         }
         let this = self.clone();
         let handle = tokio::spawn(async move {
-            while this.running.load(Ordering::SeqCst) {
+            while this.state.running.load(Ordering::SeqCst) {
                 if let Err(error) = this.run().await {
                     log::error!("watcher polling stopped after an error: {error}");
-                    this.running.store(false, Ordering::SeqCst);
+                    this.state.running.store(false, Ordering::SeqCst);
                     break;
                 }
                 tokio::time::sleep(interval).await;
             }
         });
-        *self.task.lock().unwrap() = Some(handle);
+        *self.state.task.lock().unwrap() = Some(handle);
     }
 
     /// Stop background polling (`stop`).
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(h) = self.task.lock().unwrap().take() {
+        self.state.running.store(false, Ordering::SeqCst);
+        if let Some(h) = self.state.task.lock().unwrap().take() {
             h.abort();
         }
     }
 
     /// Whether the background loop is running (`running`).
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.state.running.load(Ordering::SeqCst)
     }
 
     /// Sleep for `duration`, polling registered watchers every 500 ms
@@ -221,9 +231,9 @@ impl WatcherBuilder {
 }
 
 impl Device {
-    /// The background watcher manager (`d.watcher`).
+    /// The background watcher manager shared across clones of this device (`d.watcher`).
     pub fn watcher(&self) -> Watcher {
-        Watcher::new(self.clone())
+        Watcher::new(self.clone(), self.shared_watcher())
     }
 
     /// Poll watchers until none fire for `stable` seconds, or `timeout` elapses.
@@ -256,14 +266,41 @@ impl crate::xpath::XPathSelector {
     pub async fn click_watched(&self, watcher: &Watcher, timeout: f64) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         loop {
-            if self.exists().await? {
-                return self.click(1.0).await;
+            if let Some(el) = self.get().await? {
+                let (x, y) = el.center().ok_or_else(|| {
+                    crate::errors::Error::XPathElementNotFound("element has no bounds".into())
+                })?;
+                return self.device().click(x as f64, y as f64).await;
             }
             let _ = watcher.run().await?;
             if Instant::now() >= deadline {
-                return self.click(0.1).await;
+                return Err(crate::errors::Error::XPathElementNotFound(
+                    self.raw().to_string(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_state_retains_and_removes_rules() {
+        let state = Arc::new(WatcherState::default());
+        state.registrations.lock().unwrap().push(Registration {
+            name: "popup".into(),
+            xpaths: vec!["//Button[@text='OK']".into()],
+            action: Action::Press("back".into()),
+        });
+        assert_eq!(state.registrations.lock().unwrap().len(), 1);
+        state
+            .registrations
+            .lock()
+            .unwrap()
+            .retain(|r| r.name != "popup");
+        assert!(state.registrations.lock().unwrap().is_empty());
     }
 }

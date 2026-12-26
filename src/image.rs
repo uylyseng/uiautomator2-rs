@@ -34,8 +34,8 @@ pub fn match_in(screen: &RgbImage, template: &RgbImage) -> Option<Match> {
     {
         return None;
     }
-    let s: GrayImage = image::DynamicImage::ImageRgb8(screen.clone()).to_luma8();
-    let t: GrayImage = image::DynamicImage::ImageRgb8(template.clone()).to_luma8();
+    let s: GrayImage = image::imageops::grayscale(screen);
+    let t: GrayImage = image::imageops::grayscale(template);
     match_in_pyramid(&s, &t)
 }
 
@@ -104,18 +104,20 @@ fn match_in_pyramid(screen: &GrayImage, template: &GrayImage) -> Option<Match> {
                 let roi =
                     image::imageops::crop_imm(screen, rx0, ry0, rx1 - rx0, ry1 - ry0).to_image();
                 if let Some(local) = match_in_exact(&roi, template) {
-                    let ox = rx0 as i64;
-                    let oy = ry0 as i64;
-                    return Some(Match {
-                        confidence: local.confidence,
-                        center: (local.center.0 + ox, local.center.1 + oy),
-                        rect: (
-                            local.rect.0 + ox,
-                            local.rect.1 + oy,
-                            local.rect.2 + ox,
-                            local.rect.3 + oy,
-                        ),
-                    });
+                    if local.confidence >= 0.5 {
+                        let ox = rx0 as i64;
+                        let oy = ry0 as i64;
+                        return Some(Match {
+                            confidence: local.confidence,
+                            center: (local.center.0 + ox, local.center.1 + oy),
+                            rect: (
+                                local.rect.0 + ox,
+                                local.rect.1 + oy,
+                                local.rect.2 + ox,
+                                local.rect.3 + oy,
+                            ),
+                        });
+                    }
                 }
             }
         }

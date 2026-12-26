@@ -12,9 +12,8 @@ use regex::Regex;
 use crate::device::Device;
 use crate::errors::{Error, Result};
 use crate::selector::Selector;
-use crate::server::{U2_APK, U2_APK_VERSION};
+use crate::server::{HELPER_PACKAGE as IME_PACKAGE, U2_APK, U2_APK_VERSION};
 
-const IME_PACKAGE: &str = "com.github.uiautomator2";
 const IME_ID: &str = "com.github.uiautomator2/.AdbKeyboard";
 const ACTION_INPUT: &str = "ADB_KEYBOARD_INPUT_TEXT";
 const ACTION_CLEAR: &str = "ADB_KEYBOARD_CLEAR_TEXT";
@@ -89,9 +88,22 @@ impl Device {
     }
 
     async fn setup_ime(&self) -> Result<()> {
-        // Write the embedded unified u2.apk to a temp file and install it.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // Unique temp filename per task/device so concurrent installs don't collide.
+        let serial_tag: String = self
+            .adb()
+            .serial()
+            .unwrap_or("dev")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let mut path = std::env::temp_dir();
-        path.push(format!("u2-adbkeyboard-{}.apk", std::process::id()));
+        path.push(format!(
+            "u2-adbkeyboard-{}-{seq}-{serial_tag}.apk",
+            std::process::id()
+        ));
         tokio::fs::write(&path, U2_APK).await?;
         let path_str = path.to_string_lossy().into_owned();
         let res = match self

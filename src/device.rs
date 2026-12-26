@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::errors::{Error, Result};
-use crate::proto::{DEFAULT_SERVER_PORT, HTTP_TIMEOUT, SCROLL_STEPS};
+use crate::proto::{DEFAULT_SERVER_PORT, HTTP_TIMEOUT, SCROLL_STEPS, STEPS_PER_SEC};
 use crate::selector::Selector;
 use crate::server::Server;
 use crate::settings::Settings;
@@ -21,7 +21,7 @@ use crate::uiobject::UiObject;
 const OUR_APPS: [&str; 3] = [
     "com.github.uiautomator",
     "com.github.uiautomator.test",
-    "com.github.uiautomator2",
+    crate::server::HELPER_PACKAGE,
 ];
 
 /// A connected device (optionally scoped to a specific display id) with the
@@ -31,6 +31,8 @@ pub struct Device {
     server: Arc<Server>,
     settings: Arc<Mutex<Settings>>,
     display_id: i64,
+    #[cfg(feature = "xpath")]
+    watcher: Arc<crate::watcher::WatcherState>,
 }
 
 impl Device {
@@ -40,6 +42,8 @@ impl Device {
             server: Arc::new(server),
             settings: Arc::new(Mutex::new(Settings::default())),
             display_id: 0,
+            #[cfg(feature = "xpath")]
+            watcher: Arc::new(crate::watcher::WatcherState::default()),
         }
     }
 
@@ -55,7 +59,14 @@ impl Device {
             server: self.server.clone(),
             settings: self.settings.clone(),
             display_id,
+            #[cfg(feature = "xpath")]
+            watcher: self.watcher.clone(),
         })
+    }
+
+    #[cfg(feature = "xpath")]
+    pub(crate) fn shared_watcher(&self) -> Arc<crate::watcher::WatcherState> {
+        self.watcher.clone()
     }
 
     /// The display id this handle targets (`0` for the primary display).
@@ -134,10 +145,21 @@ impl Device {
         self.jsonrpc("deviceInfo", json!([])).await
     }
 
-    /// Screen size in pixels (`window_size`). Uses adb for display 0, or
-    /// `getDisplays()` when scoped to a secondary display.
+    /// Screen size in pixels (`window_size`). Uses `deviceInfo` JSON-RPC on display 0
+    /// (faster than `adb wm size` and reflects current rotation), falling back to adb;
+    /// uses `getDisplays()` when scoped to a secondary display.
     pub async fn window_size(&self) -> Result<(u32, u32)> {
         if self.display_id == 0 {
+            if let Ok(info) = self.info().await {
+                let w = info.get("displayWidth").and_then(Value::as_u64).unwrap_or(0);
+                let h = info
+                    .get("displayHeight")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if w > 0 && h > 0 {
+                    return Ok((w as u32, h as u32));
+                }
+            }
             let ws = self.adb().window_size(None).await?;
             return Ok((ws.width, ws.height));
         }
@@ -223,6 +245,23 @@ impl Device {
         Ok(())
     }
 
+    /// Convert two possibly-fractional points to absolute pixels with at most one `window_size` RPC.
+    async fn abs_pair(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> Result<((i64, i64), (i64, i64))> {
+        if x1 < 1.0 || y1 < 1.0 || x2 < 1.0 || y2 < 1.0 {
+            let (w, h) = self.window_size().await?;
+            let (wf, hf) = (w as f64, h as f64);
+            let scale = |x: f64, y: f64| {
+                (
+                    if x < 1.0 { (wf * x) as i64 } else { x as i64 },
+                    if y < 1.0 { (hf * y) as i64 } else { y as i64 },
+                )
+            };
+            Ok((scale(x1, y1), scale(x2, y2)))
+        } else {
+            Ok(((x1 as i64, y1 as i64), (x2 as i64, y2 as i64)))
+        }
+    }
+
     /// Swipe from (fx, fy) to (tx, ty) (`swipe`). `duration` → steps
     /// (`int(duration*200)`); defaults to `SCROLL_STEPS`.
     pub async fn swipe(
@@ -233,10 +272,9 @@ impl Device {
         ty: f64,
         duration: Option<f64>,
     ) -> Result<()> {
-        let (afx, afy) = self.abs_pos(fx, fy).await?;
-        let (atx, aty) = self.abs_pos(tx, ty).await?;
+        let ((afx, afy), (atx, aty)) = self.abs_pair(fx, fy, tx, ty).await?;
         let steps = duration
-            .map(|d| (d * 200.0) as i64)
+            .map(|d| (d * STEPS_PER_SEC) as i64)
             .unwrap_or(SCROLL_STEPS as i64);
         self.jsonrpc(
             "swipe",
@@ -248,9 +286,8 @@ impl Device {
 
     /// Drag from (sx, sy) to (ex, ey) (`drag`).
     pub async fn drag(&self, sx: f64, sy: f64, ex: f64, ey: f64, duration: f64) -> Result<()> {
-        let (asx, asy) = self.abs_pos(sx, sy).await?;
-        let (aex, aey) = self.abs_pos(ex, ey).await?;
-        let steps = (duration * 200.0) as i64;
+        let ((asx, asy), (aex, aey)) = self.abs_pair(sx, sy, ex, ey).await?;
+        let steps = (duration * STEPS_PER_SEC) as i64;
         self.jsonrpc(
             "drag",
             swipe_params(asx, asy, aex, aey, steps, self.display_id),
@@ -262,7 +299,7 @@ impl Device {
     /// Swipe through a sequence of points (`swipe_points`).
     pub async fn swipe_points(&self, points: &[(i64, i64)], duration: f64) -> Result<()> {
         let flat: Vec<i64> = points.iter().flat_map(|&(x, y)| [x, y]).collect();
-        let steps = (duration * 200.0) as i64;
+        let steps = (duration * STEPS_PER_SEC) as i64;
         let params = if self.display_id == 0 {
             json!([flat, steps])
         } else {
@@ -408,6 +445,10 @@ impl Device {
                     .map_err(|e| Error::Http(format!("bad screenshot jpeg: {e}")))?;
                 Ok(img.to_rgb8())
             }
+            Err(err) => {
+                log::debug!("takeScreenshot RPC failed, falling back to adb screencap: {err}");
+                Ok(self.adb().screenshot(None, true).await?)
+            }
             _ => Ok(self.adb().screenshot(None, true).await?),
         }
     }
@@ -437,12 +478,15 @@ impl Device {
         } else {
             json!([compressed, max_depth])
         };
-        for _ in 0..3 {
+        for attempt in 0..3 {
             let v = self.jsonrpc("dumpWindowHierarchy", params.clone()).await?;
             if let Some(s) = v.as_str() {
                 if !s.is_empty() {
                     return Ok(s.to_string());
                 }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
             }
         }
         Err(Error::HierarchyEmpty(
@@ -570,46 +614,12 @@ impl Device {
     /// `dumpsys window windows`), and finally to `adbutils::AdbDevice::app_current`.
     /// On secondary displays, delegates to [`Device::app_current_on_display`].
     pub async fn app_current(&self) -> Result<RunningAppInfo> {
-        if self.display_id != 0 {
-            return self.app_current_on_display(self.display_id).await;
-        }
-        if let Ok(out) = self
-            .adb()
-            .shell(["dumpsys", "activity", "activities"])
-            .await
-        {
-            if let Some(info) = parse_foreground_app(&out, 0) {
-                return Ok(info);
-            }
-        }
-        if let Ok(out) = self.adb().shell(["dumpsys", "window", "displays"]).await {
-            if let Some(info) = parse_window_focus(&out, 0) {
-                return Ok(info);
-            }
-        }
-        Ok(self.adb().app_current().await?)
+        self.app_current_on_display(self.display_id).await
     }
 
     /// Foreground app info on a specific display id.
     /// Does not fall back to the primary display for non-zero `display_id`.
     pub async fn app_current_on_display(&self, display_id: i64) -> Result<RunningAppInfo> {
-        if display_id == 0 {
-            if let Ok(out) = self
-                .adb()
-                .shell(["dumpsys", "activity", "activities"])
-                .await
-            {
-                if let Some(info) = parse_foreground_app(&out, 0) {
-                    return Ok(info);
-                }
-            }
-            if let Ok(out) = self.adb().shell(["dumpsys", "window", "displays"]).await {
-                if let Some(info) = parse_window_focus(&out, 0) {
-                    return Ok(info);
-                }
-            }
-            return Ok(self.adb().app_current().await?);
-        }
         if let Ok(out) = self
             .adb()
             .shell(["dumpsys", "activity", "activities"])
@@ -623,6 +633,9 @@ impl Device {
             if let Some(info) = parse_window_focus(&out, display_id) {
                 return Ok(info);
             }
+        }
+        if display_id == 0 {
+            return Ok(self.adb().app_current().await?);
         }
         Err(Error::AppNotFound(format!(
             "couldn't get focused app on display {display_id}"
@@ -822,7 +835,7 @@ impl Device {
         self.settings.lock().unwrap().wait_timeout
     }
 
-    /// Unlock the screen (`unlock`): if off, power on and swipe diagonally.
+    /// Unlock the screen (`unlock`): if off, power on and swipe straight up.
     pub async fn unlock(&self) -> Result<()> {
         let info = self.info().await?;
         let on = info
@@ -831,7 +844,7 @@ impl Device {
             .unwrap_or(true);
         if !on {
             self.adb().shell(["input", "keyevent", "POWER"]).await?;
-            self.swipe(0.1, 0.9, 0.9, 0.1, None).await?;
+            self.swipe(0.5, 0.85, 0.5, 0.25, None).await?;
         }
         Ok(())
     }
@@ -904,12 +917,7 @@ fn inject_touch_params(action: i64, x: i64, y: i64, display_id: i64) -> Value {
 /// Connect to a device (defaulting to the sole connected one) and start the
 /// server. Mirrors `connect_usb`.
 pub async fn connect_usb(serial: Option<&str>) -> Result<Device> {
-    let client = adbutils::AdbClient::default();
-    let dev = match serial {
-        Some(s) => client.device(s),
-        None => client.any_device().await?,
-    };
-    Device::connect(dev, DEFAULT_SERVER_PORT).await
+    connect_usb_with_timeout(serial, crate::server::LAUNCH_TIMEOUT).await
 }
 
 /// Connect to a device and start the server, bounding setup and startup by `timeout`.
@@ -1031,11 +1039,7 @@ pub(crate) fn parse_foreground_app(output: &str, target_display: i64) -> Option<
                     return Some(info);
                 }
             }
-            let mut combined = String::from(preamble);
-            for block in candidates {
-                combined.push_str(block);
-            }
-            return parse_resumed_activity(&combined);
+            return parse_resumed_activity(preamble);
         }
         if let Some(info) = parse_resumed_activity(blocks[0]) {
             return Some(info);

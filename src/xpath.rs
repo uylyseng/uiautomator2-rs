@@ -298,8 +298,17 @@ impl XPathSelector {
         }
     }
 
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
     async fn page(&self) -> Result<PageSource> {
-        let xml = self.device.dump_hierarchy(false, 50).await?;
+        let max_depth = self.device.settings().max_depth;
+        let xml = self.device.dump_hierarchy(false, max_depth).await?;
         PageSource::parse(&xml)
     }
 
@@ -321,9 +330,10 @@ impl XPathSelector {
 
     /// Poll until an element matches or `timeout` elapses (`wait`).
     pub async fn wait(&self, timeout: f64) -> Result<Option<XmlElement>> {
+        let query = compile_xpath(&self.raw)?;
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         loop {
-            if let Some(el) = self.get().await? {
+            if let Some(el) = self.page().await?.eval(&query)?.into_iter().next() {
                 return Ok(Some(el));
             }
             if Instant::now() >= deadline {
@@ -335,9 +345,10 @@ impl XPathSelector {
 
     /// Poll until nothing matches or `timeout` elapses (`wait_gone`).
     pub async fn wait_gone(&self, timeout: f64) -> Result<bool> {
+        let query = compile_xpath(&self.raw)?;
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         loop {
-            if !self.exists().await? {
+            if self.page().await?.eval(&query)?.is_empty() {
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -392,9 +403,10 @@ impl XPathSelector {
     /// Swipe inside the matched element and return whether the hierarchy changed
     /// (`el.scroll`).
     pub async fn scroll(&self, direction: crate::proto::Direction, timeout: f64) -> Result<bool> {
-        let before = self.device.dump_hierarchy(false, 50).await?;
+        let max_depth = self.device.settings().max_depth;
+        let before = self.device.dump_hierarchy(false, max_depth).await?;
         self.swipe(direction, 0.8, timeout).await?;
-        let after = self.device.dump_hierarchy(false, 50).await?;
+        let after = self.device.dump_hierarchy(false, max_depth).await?;
         Ok(before != after)
     }
 }

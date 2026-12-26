@@ -29,7 +29,7 @@ fn print_usage() {
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -37,7 +37,15 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
+fn usage_error(msg: &str) -> Result<ExitCode> {
+    if !msg.is_empty() {
+        eprintln!("error: {msg}");
+    }
+    print_usage();
+    Ok(ExitCode::from(2))
+}
+
+async fn run() -> Result<ExitCode> {
     let mut args = env::args().skip(1).peekable();
     let mut serial: Option<String> = None;
 
@@ -46,21 +54,18 @@ async fn run() -> Result<()> {
             args.next();
             serial = args.next();
             if serial.is_none() {
-                eprintln!("error: -s/--serial requires a value");
-                print_usage();
-                std::process::exit(2);
+                return usage_error("-s/--serial requires a value");
             }
         } else if arg == "-h" || arg == "--help" {
             print_usage();
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         } else {
             break;
         }
     }
 
     let Some(cmd) = args.next() else {
-        print_usage();
-        std::process::exit(2);
+        return usage_error("");
     };
     let rest: Vec<String> = args.collect();
 
@@ -77,13 +82,15 @@ async fn run() -> Result<()> {
                 Some(s) => client.device(s),
                 None => client.any_device().await?,
             };
-            let _ = dev.shell("pkill -f com.github.uiautomator2.Console").await;
+            let _ = dev
+                .shell(format!("pkill -f {}", uiautomator2::server::MAIN_CLASS))
+                .await;
             let _ = dev.shell("pkill -f com.wetest.uia2.Main").await;
             let apk = uiautomator2::server::remote_apk_path();
             let _ = dev.shell(["rm", "-f", &apk]).await;
             let _ = dev.shell(["rm", "-f", "/data/local/tmp/u2.jar"]).await;
             for pkg in [
-                "com.github.uiautomator2",
+                uiautomator2::server::HELPER_PACKAGE,
                 "com.github.uiautomator",
                 "com.github.uiautomator.test",
             ] {
@@ -113,8 +120,7 @@ async fn run() -> Result<()> {
         }
         "shell" => {
             if rest.is_empty() {
-                eprintln!("error: shell requires <CMD...>");
-                std::process::exit(2);
+                return usage_error("shell requires <CMD...>");
             }
             let d = uiautomator2::connect(serial.as_deref()).await?;
             let out = d.shell(rest).await?;
@@ -122,8 +128,7 @@ async fn run() -> Result<()> {
         }
         "push" => {
             if rest.len() < 2 {
-                eprintln!("error: push requires <SRC> <DST>");
-                std::process::exit(2);
+                return usage_error("push requires <SRC> <DST>");
             }
             let d = uiautomator2::connect(serial.as_deref()).await?;
             let n = d.push(&rest[0], &rest[1], 0o644).await?;
@@ -131,8 +136,7 @@ async fn run() -> Result<()> {
         }
         "pull" => {
             if rest.len() < 2 {
-                eprintln!("error: pull requires <SRC> <DST>");
-                std::process::exit(2);
+                return usage_error("pull requires <SRC> <DST>");
             }
             let d = uiautomator2::connect(serial.as_deref()).await?;
             let n = d.pull(&rest[0], &rest[1]).await?;
@@ -154,7 +158,11 @@ async fn run() -> Result<()> {
                 .await
                 .unwrap_or_default();
             let alive = uiautomator2::jsonrpc::ping(&dev, uiautomator2::DEFAULT_SERVER_PORT).await;
-            println!("device: {ser} (Android {rel}, SDK {sdk})");
+            println!(
+                "device: {ser} (Android {}, SDK {})",
+                rel.trim(),
+                sdk.trim()
+            );
             println!("server_ping: {alive}");
             println!("u2_apk_version: {}", uiautomator2::server::U2_APK_VERSION);
             println!(
@@ -165,7 +173,7 @@ async fn run() -> Result<()> {
                 .shell(["settings", "get", "secure", "default_input_method"])
                 .await
             {
-                println!("default_ime: {ime}");
+                println!("default_ime: {}", ime.trim());
             }
         }
         "version" => {
@@ -177,8 +185,7 @@ async fn run() -> Result<()> {
         }
         "install" => {
             let Some(target) = rest.first() else {
-                eprintln!("error: install requires <PATH_OR_URL>");
-                std::process::exit(2);
+                return usage_error("install requires <PATH_OR_URL>");
             };
             let d = uiautomator2::connect(serial.as_deref()).await?;
             d.app_install(target).await?;
@@ -193,15 +200,12 @@ async fn run() -> Result<()> {
                 let ok = d.app_uninstall(pkg).await?;
                 println!("{pkg}: {}", if ok { "uninstalled" } else { "failed" });
             } else {
-                eprintln!("error: uninstall requires --all or <PACKAGE>");
-                std::process::exit(2);
+                return usage_error("uninstall requires --all or <PACKAGE>");
             }
         }
         other => {
-            eprintln!("error: unknown command '{other}'");
-            print_usage();
-            std::process::exit(2);
+            return usage_error(&format!("unknown command '{other}'"));
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

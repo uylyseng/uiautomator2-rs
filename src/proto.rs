@@ -9,6 +9,9 @@ pub const SCROLL_STEPS: u32 = 55;
 /// Default HTTP timeout (seconds) for JSON-RPC calls (`HTTP_TIMEOUT`).
 pub const HTTP_TIMEOUT: f64 = 300.0;
 
+/// Android `UiDevice` gesture steps per second (5 ms/step).
+pub(crate) const STEPS_PER_SEC: f64 = 200.0;
+
 /// Scroll/fling/swipe direction. Wire values match the Python enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::device::Device;
 use crate::errors::{Error, Result};
-use crate::proto::{Direction, SCROLL_STEPS};
+use crate::proto::{Direction, SCROLL_STEPS, STEPS_PER_SEC};
 use crate::selector::Selector;
 
 /// A UiObject's selector: either a locally-built [`Selector`] or a raw selector
@@ -161,8 +161,25 @@ impl UiObject {
     }
 
     /// Tap only if present within `timeout` (`click_exists`).
+    /// When `timeout <= 0`, skips the redundant `waitForExists` RPC and reads `objInfo` directly.
     pub async fn click_exists(&self, timeout: Option<f64>) -> Result<bool> {
-        if self.wait(true, Some(timeout.unwrap_or(0.0))).await? {
+        let t = timeout.unwrap_or(0.0);
+        if t <= 0.0 {
+            let info = match self.info().await {
+                Ok(v) => v,
+                Err(Error::UiObjectNotFound(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let b = info
+                .get("visibleBounds")
+                .or_else(|| info.get("bounds"))
+                .ok_or_else(|| Error::UiObjectNotFound("no bounds in objInfo".into()))?;
+            let (lx, ly, rx, ry) = bounds_of(b);
+            let (x, y) = (lx + (rx - lx) / 2, ly + (ry - ly) / 2);
+            self.device.click(x as f64, y as f64).await?;
+            return Ok(true);
+        }
+        if self.wait(true, Some(t)).await? {
             let (x, y) = self.center(None).await?;
             self.device.click(x as f64, y as f64).await?;
             Ok(true)
@@ -182,7 +199,7 @@ impl UiObject {
     pub async fn drag_to(&self, x: i64, y: i64, duration: f64) -> Result<()> {
         self.rpc(
             "dragTo",
-            vec![json!(x), json!(y), json!((duration * 200.0) as i64)],
+            vec![json!(x), json!(y), json!((duration * STEPS_PER_SEC) as i64)],
         )
         .await?;
         Ok(())
@@ -566,7 +583,7 @@ impl UiObject {
         let cx = (lx + rx) / 2;
         let cy = (ly + ry) / 2;
         // Device::swipe derives steps from duration as `duration * 200`.
-        let duration = Some(steps.unwrap_or(10) as f64 / 200.0);
+        let duration = Some(steps.unwrap_or(10) as f64 / STEPS_PER_SEC);
         let (tx, ty) = match direction {
             Direction::Up => (cx, ly),
             Direction::Down => (cx, ry - 1),

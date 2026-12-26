@@ -222,8 +222,38 @@ async fn watcher_run_no_match_does_not_fire() {
 async fn image_match_self_reference() {
     let d = dev().await;
     let screen = d.screenshot().await.unwrap();
-    // Crop a distinctive-ish region as a template and match it back.
-    let (tx, ty, tw, th) = (screen.width() / 3, screen.height() / 3, 60u32, 60u32);
+    let (tw, th) = (60u32, 60u32);
+    // Pick the highest-contrast 60x60 region so uniform backgrounds never produce ties.
+    let (mut best_x, mut best_y, mut best_var) = (0u32, 0u32, -1.0f64);
+    let step = 40u32;
+    let mut y = 0u32;
+    while y + th <= screen.height() {
+        let mut x = 0u32;
+        while x + tw <= screen.width() {
+            let mut sum = 0.0f64;
+            let mut sum_sq = 0.0f64;
+            let mut count = 0.0f64;
+            for py in (y..y + th).step_by(4) {
+                for px in (x..x + tw).step_by(4) {
+                    let p = screen.get_pixel(px, py).0;
+                    let lum = 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64;
+                    sum += lum;
+                    sum_sq += lum * lum;
+                    count += 1.0;
+                }
+            }
+            let mean = sum / count;
+            let var = sum_sq / count - mean * mean;
+            if var > best_var {
+                best_var = var;
+                best_x = x;
+                best_y = y;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    let (tx, ty) = (best_x, best_y);
     let template = image::imageops::crop_imm(&screen, tx, ty, tw, th).to_image();
     let m = uiautomator2::image::match_in(&screen, &template).expect("should match");
     assert!(m.confidence > 0.95, "confidence {}", m.confidence);

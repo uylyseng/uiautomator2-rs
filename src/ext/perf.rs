@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use regex::Regex;
 
+use super::escape_html;
 use crate::device::Device;
 use crate::errors::Result;
 
@@ -96,9 +97,8 @@ impl Perf {
             .shell(["cat", &format!("/proc/{pid}/stat")])
             .await?;
         let pjiff = proc
-            .split(") ")
-            .nth(1)
-            .map(|rest| {
+            .rsplit_once(") ")
+            .map(|(_, rest)| {
                 let v: Vec<i64> = rest
                     .split_whitespace()
                     .filter_map(|s| s.parse().ok())
@@ -145,9 +145,9 @@ fn parse_gfxinfo_fps(output: &str) -> f64 {
         if cols.len() >= 14 {
             if let (Ok(start), Ok(end)) = (cols[1].parse::<i64>(), cols[13].parse::<i64>()) {
                 if start > 0 && end > start {
-                    // Android rounds each frame's presentation time up to the 16.67 ms vsync slot.
+                    // Guard against bogus sub-ms deltas without capping 90/120/144+ Hz displays.
                     let dur_ms = (end - start) as f64 / 1_000_000.0;
-                    total_ms += dur_ms.max(1000.0 / 60.0);
+                    total_ms += dur_ms.max(1.0);
                     frames += 1;
                 }
             }
@@ -156,7 +156,7 @@ fn parse_gfxinfo_fps(output: &str) -> f64 {
     if frames == 0 || total_ms <= 0.0 {
         return 0.0;
     }
-    let fps = (frames as f64 * 1000.0 / total_ms).min(120.0);
+    let fps = (frames as f64 * 1000.0 / total_ms).min(240.0);
     (fps * 10.0).round() / 10.0
 }
 
@@ -200,14 +200,13 @@ impl Perf {
             .collect();
         let cpu: Vec<f64> = samples.iter().map(|s| s.pcpu).collect();
         let fps: Vec<f64> = samples.iter().map(|s| s.fps).collect();
+        let pkg = escape_html(&self.package_name);
         let html = format!(
-            "<!doctype html><meta charset=utf-8><title>Perf Report - {}</title>\
+            "<!doctype html><meta charset=utf-8><title>Perf Report - {pkg}</title>\
              <style>body{{font-family:sans-serif;max-width:860px;margin:24px auto;padding:0 16px}}\
              section{{margin:20px 0}}</style>\
-             <h1>Performance: {} ({} samples)</h1>\
+             <h1>Performance: {pkg} ({} samples)</h1>\
              <section>{}</section><section>{}</section><section>{}</section>",
-            self.package_name,
-            self.package_name,
             samples.len(),
             render_svg_chart("Memory PSS", "MB", &mem, "#2563eb"),
             render_svg_chart("Process CPU", "%", &cpu, "#dc2626"),
@@ -223,11 +222,13 @@ pub fn render_svg_chart(title: &str, unit: &str, values: &[f64], color: &str) ->
     let (w, h, pad) = (720.0_f64, 180.0_f64, 28.0_f64);
     let inner_w = w - pad * 2.0;
     let inner_h = h - pad * 2.0;
+    let title_esc = escape_html(title);
+    let unit_esc = escape_html(unit);
     if values.is_empty() {
         return format!(
             "<svg width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" xmlns=\"http://www.w3.org/2000/svg\">\
              <rect width=\"100%\" height=\"100%\" fill=\"#f8fafc\" stroke=\"#e2e8f0\"/>\
-             <text x=\"{pad}\" y=\"22\" font-size=\"14\" fill=\"#0f172a\">{title} ({unit}) — no samples</text></svg>"
+             <text x=\"{pad}\" y=\"22\" font-size=\"14\" fill=\"#0f172a\">{title_esc} ({unit_esc}) — no samples</text></svg>"
         );
     }
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -250,7 +251,7 @@ pub fn render_svg_chart(title: &str, unit: &str, values: &[f64], color: &str) ->
     format!(
         "<svg width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" xmlns=\"http://www.w3.org/2000/svg\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#f8fafc\" stroke=\"#e2e8f0\"/>\
-         <text x=\"{pad}\" y=\"20\" font-size=\"14\" font-weight=\"600\" fill=\"#0f172a\">{title} ({unit})</text>\
+         <text x=\"{pad}\" y=\"20\" font-size=\"14\" font-weight=\"600\" fill=\"#0f172a\">{title_esc} ({unit_esc})</text>\
          <text x=\"{}\" y=\"20\" text-anchor=\"end\" font-size=\"12\" fill=\"#475569\">min {min:.1} · avg {avg:.1} · max {max:.1}</text>\
          <polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" points=\"{points}\"/></svg>",
         w - pad
@@ -281,6 +282,21 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
         let fps = parse_gfxinfo_fps(sample);
         assert!(fps > 40.0 && fps <= 60.0, "unexpected fps {fps}");
         assert_eq!(parse_gfxinfo_fps("no profile data"), 0.0);
+    }
+
+    #[test]
+    fn parse_gfxinfo_fps_supports_120hz_and_compute_cpu_handles_zero_dt() {
+        let sample_120 = "\
+---PROFILEDATA---
+Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,AnimationStart,PerformTraversalsStart,DrawStart,SyncQueued,SyncStart,IssueDrawCommandsStart,SwapBuffers,FrameCompleted,DequeueBufferDuration,QueueBufferDuration,
+0,1000000000,1000000000,0,0,0,0,0,0,0,0,0,0,1008333333,0,0,
+0,2000000000,2000000000,0,0,0,0,0,0,0,0,0,0,2008333333,0,0,
+---PROFILEDATA---
+";
+        let fps = parse_gfxinfo_fps(sample_120);
+        assert!((fps - 120.0).abs() < 0.5, "expected ~120fps, got {fps}");
+        assert_eq!(compute_cpu((100, 50, 10), (100, 50, 10)), (0.0, 0.0));
+        assert_eq!(compute_cpu((100, 50, 10), (200, 100, 35)), (25.0, 50.0));
     }
 
     #[test]

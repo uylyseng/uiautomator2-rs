@@ -26,8 +26,14 @@ pub(crate) static U2_APK: &[u8] = include_bytes!("../assets/u2.apk");
 /// Default device path for `u2.apk` (overridable via `U2_APK_PATH`).
 pub const DEFAULT_REMOTE_APK: &str = "/data/local/tmp/u2.apk";
 
-const MAIN_CLASS: &str = "com.github.uiautomator2.Console";
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Android package name installed by `u2.apk` (hosts `AdbKeyboard`).
+pub const HELPER_PACKAGE: &str = "com.github.uiautomator2";
+
+/// Java entrypoint class launched via `app_process`.
+pub const MAIN_CLASS: &str = "com.github.uiautomator2.Console";
+
+/// Default server connect/launch timeout.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolve the on-device `u2.apk` path, honoring `U2_APK_PATH` when set and non-empty.
 pub fn remote_apk_path() -> String {
@@ -121,10 +127,24 @@ impl Server {
             return Err(Error::Connect("connect timeout must be > 0".into()));
         }
         let fut = async {
-            if jsonrpc::ping(&self.dev, self.port).await && self.check_device_apk_size().await {
+            let sync = self.dev.sync();
+            let (alive, stat_res) = tokio::join!(
+                jsonrpc::ping(&self.dev, self.port),
+                sync.stat(&self.apk_path),
+            );
+            let apk_matches = matches!(
+                &stat_res,
+                Ok(info)
+                    if info.mode & 0o040000 == 0
+                        && info.mtime.is_some()
+                        && u64::from(info.size) == U2_APK.len() as u64
+            );
+            if alive && apk_matches {
                 return Ok(());
             }
-            self.setup_apk().await?;
+            if !apk_matches {
+                self.setup_apk_with_stat(stat_res.ok()).await?;
+            }
             // Drop a finished process handle.
             {
                 let mut guard = self.proc.lock().await;
@@ -134,7 +154,7 @@ impl Server {
                     }
                 }
             }
-            if !jsonrpc::ping(&self.dev, self.port).await {
+            if !alive {
                 self.launch().await?;
                 self.wait_ready(timeout).await?;
             }
@@ -148,11 +168,9 @@ impl Server {
         }
     }
 
-    /// Push `u2.apk` when missing or mismatched in size (`_setup_apk`).
-    /// Uses fast adb `STAT` size check first (matching upstream `3.15.0`),
-    /// falling back to MD5 only if `stat` fails.
-    async fn setup_apk(&self) -> Result<()> {
-        if let Ok(info) = self.dev.sync().stat(&self.apk_path).await {
+    /// Push `u2.apk` when missing or mismatched in size (`_setup_apk`), reusing a prior `STAT` result.
+    async fn setup_apk_with_stat(&self, stat: Option<adbutils::proto::FileInfo>) -> Result<()> {
+        if let Some(info) = stat {
             if info.mode & 0o040000 != 0 {
                 let _ = self.dev.shell(["rm", "-rf", &self.apk_path]).await;
             } else if info.mtime.is_some() && u64::from(info.size) == U2_APK.len() as u64 {
@@ -169,18 +187,6 @@ impl Server {
             .push_bytes(U2_APK, &self.apk_path, 0o644)
             .await?;
         Ok(())
-    }
-
-    /// Fast size-only check via adb `STAT` (avoids reading 3.7 MB for MD5).
-    async fn check_device_apk_size(&self) -> bool {
-        match self.dev.sync().stat(&self.apk_path).await {
-            Ok(info) => {
-                info.mode & 0o040000 == 0
-                    && info.mtime.is_some()
-                    && u64::from(info.size) == U2_APK.len() as u64
-            }
-            Err(_) => false,
-        }
     }
 
     /// True if the on-device APK's MD5 matches the embedded one
@@ -265,11 +271,11 @@ impl Server {
         }
     }
 
-    /// Stop the server (`stop_uiautomator`). Kills the process and drops the
-    /// streaming shell.
+    /// Stop the server (`stop_uiautomator`). Kills only the process matching this port
+    /// and drops the streaming shell.
     pub async fn stop(&self) -> Result<()> {
-        // Kill the on-device process, then abort the reader (drops the socket).
-        let _ = self.dev.shell(format!("pkill -f {MAIN_CLASS}")).await;
+        let pattern = format!("{MAIN_CLASS} -p {}($| )", self.port);
+        let _ = self.dev.shell(format!("pkill -f '{pattern}'")).await;
         if let Some(p) = self.proc.lock().await.take() {
             p.reader.abort();
         }

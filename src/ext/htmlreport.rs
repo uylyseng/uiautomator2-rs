@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::escape_html;
 use crate::device::Device;
 use crate::errors::Result;
 
@@ -176,15 +177,6 @@ impl HtmlReport {
     }
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-/// Draw a simple red crosshair at (x, y) (`mark_point`).
 #[cfg(feature = "image")]
 fn mark_point(img: &mut image::RgbImage, x: i64, y: i64) {
     let red = image::Rgb([255, 0, 0]);
