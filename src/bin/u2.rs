@@ -88,6 +88,15 @@ async fn run() -> Result<ExitCode> {
             let _ = dev.shell("pkill -f com.wetest.uia2.Main").await;
             let apk = uiautomator2::server::remote_apk_path();
             let _ = dev.shell(["rm", "-f", &apk]).await;
+            // Only remove our own fallback apk; u2dir may hold files from a custom U2_APK_PATH.
+            let _ = dev
+                .shell(["rm", "-f", uiautomator2::server::FALLBACK_REMOTE_APK])
+                .await;
+            if let Some(dir) =
+                uiautomator2::server::parent_dir(uiautomator2::server::FALLBACK_REMOTE_APK)
+            {
+                let _ = dev.shell(["rmdir", dir]).await;
+            }
             let _ = dev.shell(["rm", "-f", "/data/local/tmp/u2.jar"]).await;
             for pkg in [
                 uiautomator2::server::HELPER_PACKAGE,

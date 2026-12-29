@@ -17,14 +17,18 @@ use tokio::sync::Mutex;
 use crate::errors::{Error, Result};
 use crate::jsonrpc;
 
-/// Bundled `u2.apk` version (matches `openatx/uiautomator2` release tag `u2-0.5.8`).
-pub const U2_APK_VERSION: &str = "0.5.8";
+/// Bundled `u2.apk` version (matches `openatx/uiautomator2` release tag `u2-0.5.11`).
+pub const U2_APK_VERSION: &str = "0.5.11";
 
-/// Embedded unified uiautomator2 server + AdbKeyboard APK (`u2.apk` v0.5.8).
+/// Embedded unified uiautomator2 server + AdbKeyboard APK (`u2.apk` v0.5.11).
 pub(crate) static U2_APK: &[u8] = include_bytes!("../assets/u2.apk");
 
 /// Default device path for `u2.apk` (overridable via `U2_APK_PATH`).
 pub const DEFAULT_REMOTE_APK: &str = "/data/local/tmp/u2.apk";
+
+/// Fallback device path used when pushing to [`DEFAULT_REMOTE_APK`] fails with
+/// a device-side push rejection (stale/unwritable file or risk-control rule).
+pub const FALLBACK_REMOTE_APK: &str = "/data/local/tmp/u2dir/u2.apk";
 
 /// Android package name installed by `u2.apk` (hosts `AdbKeyboard`).
 pub const HELPER_PACKAGE: &str = "com.github.uiautomator2";
@@ -54,12 +58,24 @@ fn launch_command(remote_apk: &str, port: u16) -> String {
 }
 
 /// Return the parent directory of a POSIX device path, if any.
-fn parent_dir(path: &str) -> Option<&str> {
+pub fn parent_dir(path: &str) -> Option<&str> {
     let idx = path.rfind('/')?;
     if idx == 0 {
         None
     } else {
         Some(&path[..idx])
+    }
+}
+
+/// True when `err` represents a device-side adb sync push rejection (`FAIL` or
+/// incomplete push) rather than a transport disconnect or timeout.
+fn is_push_failure(err: &Error) -> bool {
+    match err {
+        Error::Adb(adbutils::AdbError::Adb(msg)) => {
+            let trimmed = msg.trim();
+            trimmed == "FAIL" || trimmed.starts_with("Push not complete")
+        }
+        _ => false,
     }
 }
 
@@ -75,6 +91,7 @@ pub struct Server {
     dev: AdbDevice,
     port: u16,
     apk_path: String,
+    use_fallback: AtomicBool,
     proc: Mutex<Option<ServerProc>>,
 }
 
@@ -95,6 +112,7 @@ impl Server {
             dev,
             port,
             apk_path: remote_apk_path(),
+            use_fallback: AtomicBool::new(false),
             proc: Mutex::new(None),
         };
         server.start_with_timeout(timeout).await?;
@@ -113,7 +131,11 @@ impl Server {
 
     /// The target path of `u2.apk` on the device.
     pub fn apk_path(&self) -> &str {
-        &self.apk_path
+        if self.use_fallback.load(Ordering::Acquire) {
+            FALLBACK_REMOTE_APK
+        } else {
+            &self.apk_path
+        }
     }
 
     /// Ensure `u2.apk` is present and the server is running (`start_uiautomator`).
@@ -128,9 +150,10 @@ impl Server {
         }
         let fut = async {
             let sync = self.dev.sync();
+            let target_apk = self.apk_path().to_string();
             let (alive, stat_res) = tokio::join!(
                 jsonrpc::ping(&self.dev, self.port),
-                sync.stat(&self.apk_path),
+                sync.stat(&target_apk),
             );
             let apk_matches = matches!(
                 &stat_res,
@@ -143,7 +166,7 @@ impl Server {
                 return Ok(());
             }
             if !apk_matches {
-                self.setup_apk_with_stat(stat_res.ok()).await?;
+                self.setup_apk_with_stat(&target_apk, stat_res.ok()).await?;
             }
             // Drop a finished process handle.
             {
@@ -168,37 +191,90 @@ impl Server {
         }
     }
 
-    /// Push `u2.apk` when missing or mismatched in size (`_setup_apk`), reusing a prior `STAT` result.
-    async fn setup_apk_with_stat(&self, stat: Option<adbutils::proto::FileInfo>) -> Result<()> {
+    /// Push `u2.apk` when missing or mismatched in size (`_setup_apk`), retrying
+    /// once after removing a stale target and falling back to [`FALLBACK_REMOTE_APK`]
+    /// when [`DEFAULT_REMOTE_APK`] keeps rejecting pushes. An explicit `U2_APK_PATH`
+    /// is never silently replaced.
+    async fn setup_apk_with_stat(
+        &self,
+        target_path: &str,
+        stat: Option<adbutils::proto::FileInfo>,
+    ) -> Result<()> {
+        match self.install_apk(target_path, stat).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_push_failure(&err) => {
+                if target_path != DEFAULT_REMOTE_APK {
+                    return Err(Error::Adb(adbutils::AdbError::Adb(format!(
+                        "failed to push u2.apk to {target_path} ({err}); set U2_APK_PATH to a writable path on the device"
+                    ))));
+                }
+                log::warn!(
+                    "push u2.apk to {target_path} failed ({err}), trying {FALLBACK_REMOTE_APK} instead"
+                );
+                let fallback_stat = self.dev.sync().stat(FALLBACK_REMOTE_APK).await.ok();
+                match self.install_apk(FALLBACK_REMOTE_APK, fallback_stat).await {
+                    Ok(()) => {
+                        self.use_fallback.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(ferr) if is_push_failure(&ferr) => {
+                        Err(Error::Adb(adbutils::AdbError::Adb(format!(
+                            "failed to push u2.apk to {target_path} and {FALLBACK_REMOTE_APK} ({ferr}); set U2_APK_PATH to a writable path on the device"
+                        ))))
+                    }
+                    Err(ferr) => Err(ferr),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn install_apk(
+        &self,
+        target_path: &str,
+        stat: Option<adbutils::proto::FileInfo>,
+    ) -> Result<()> {
         if let Some(info) = stat {
             if info.mode & 0o040000 != 0 {
-                let _ = self.dev.shell(["rm", "-rf", &self.apk_path]).await;
+                log::warn!("{target_path} is a directory on device, removing it");
+                let _ = self.dev.shell(["rm", "-rf", target_path]).await;
             } else if info.mtime.is_some() && u64::from(info.size) == U2_APK.len() as u64 {
                 return Ok(());
             }
-        } else if self.check_device_apk_hash().await {
+        } else if self.check_device_apk_hash(target_path).await {
             return Ok(());
         }
-        if let Some(parent) = parent_dir(&self.apk_path) {
+        if let Some(parent) = parent_dir(target_path) {
             let _ = self.dev.shell(["mkdir", "-p", parent]).await;
         }
-        self.dev
-            .sync()
-            .push_bytes(U2_APK, &self.apk_path, 0o644)
-            .await?;
-        Ok(())
+        match self.dev.sync().push_bytes(U2_APK, target_path, 0o644).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let err = Error::Adb(e);
+                if !is_push_failure(&err) {
+                    return Err(err);
+                }
+                log::debug!("push to {target_path} failed ({err}), removing target and retrying");
+                let _ = self.dev.shell(["rm", "-rf", target_path]).await;
+                self.dev
+                    .sync()
+                    .push_bytes(U2_APK, target_path, 0o644)
+                    .await?;
+                Ok(())
+            }
+        }
     }
 
     /// True if the on-device APK's MD5 matches the embedded one
     /// (`_check_device_file_hash`).
-    async fn check_device_apk_hash(&self) -> bool {
+    async fn check_device_apk_hash(&self, target_path: &str) -> bool {
         let mut hasher = Md5::new();
         hasher.update(U2_APK);
         let local = format!("{:x}", hasher.finalize());
         // toybox md5sum, falling back to md5.
-        let out = match self.dev.shell(["toybox", "md5sum", &self.apk_path]).await {
+        let out = match self.dev.shell(["toybox", "md5sum", target_path]).await {
             Ok(o) => o,
-            Err(_) => match self.dev.shell(["md5", &self.apk_path]).await {
+            Err(_) => match self.dev.shell(["md5", target_path]).await {
                 Ok(o) => o,
                 Err(_) => return false,
             },
@@ -209,7 +285,7 @@ impl Server {
     /// Launch `u2.apk` as a streamed shell and start draining its output
     /// (`launch_uiautomator` + `MockAdbProcess`).
     async fn launch(&self) -> Result<()> {
-        let cmd = launch_command(&self.apk_path, self.port);
+        let cmd = launch_command(self.apk_path(), self.port);
         let mut conn = self.dev.shell_stream(cmd).await?;
 
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -374,5 +450,22 @@ mod tests {
         assert!(!is_remote_tcp_serial("emulator-5554"));
         assert!(!is_remote_tcp_serial("ABCDEF123456"));
         assert!(!is_remote_tcp_serial("127.0.0.1:notaport"));
+    }
+
+    #[test]
+    fn classifies_push_failures_only() {
+        assert!(is_push_failure(&Error::Adb(adbutils::AdbError::Adb(
+            "FAIL".into()
+        ))));
+        assert!(is_push_failure(&Error::Adb(adbutils::AdbError::Adb(
+            " FAIL \n".into()
+        ))));
+        assert!(is_push_failure(&Error::Adb(adbutils::AdbError::Adb(
+            "Push not complete, expect pushed 10, actually pushed 0".into()
+        ))));
+        assert!(!is_push_failure(&Error::Adb(adbutils::AdbError::Adb(
+            "device 'abc' not found".into()
+        ))));
+        assert!(!is_push_failure(&Error::HttpTimeout("timeout".into())));
     }
 }

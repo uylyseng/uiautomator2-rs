@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+Ports `openatx/uiautomator2` `3.15.1–3.16.0` updates and upgrades bundled
+`assets/u2.apk` from `0.5.8` to `0.5.11`:
+
+- **Bundled server (`assets/u2.apk` `0.5.11`):**
+  - Updated `assets/u2.apk` to release `u2-0.5.11` (SHA-256 verified) and bumped
+    `server::U2_APK_VERSION` to `"0.5.11"` (includes Android 17
+    `createWindowContext()` fallback / `getDisplayDensity` fix from `0.5.9`, and
+    topmost-first window dump order with `window-type` and `window-layer`
+    attributes from `0.5.11`).
+- **APK push retry & fallback (`server`, `u2` CLI):**
+  - Added `FALLBACK_REMOTE_APK` (`/data/local/tmp/u2dir/u2.apk`) and `parent_dir`
+    helper.
+  - On device-side push failure (`FAIL` / `Push not complete`), `Server` now
+    removes the target and retries once, then falls back to
+    `FALLBACK_REMOTE_APK` when using `DEFAULT_REMOTE_APK` (leaving explicit
+    `U2_APK_PATH` untouched). Non-push transport errors propagate immediately.
+  - `u2 purge` now removes `FALLBACK_REMOTE_APK` and tries `rmdir` on its parent
+    directory without `rm -rf`.
+- **XPath (`xpath`):**
+  - Preserved negative coordinates in `XmlElement::bounds()` (`-?\d+`).
+  - Added `XmlElement::offset(px, py)` and `XmlElement::center_offset(offset)`
+    with integer truncation matching `UiObject::center`.
+- **`app_current` PID parsing (`device`):**
+  - Matched `Hist #N: ActivityRecord{<id>...}` entries to the resumed
+    `ActivityRecord` ID so another activity in the same package cannot supply
+    the PID, while allowing bare `ProcessRecord` lines inside the matched
+    `Hist` entry.
+- **Scroll HTTP timeout (`uiobject`):**
+  - Added `Scroll::http_timeout(Duration)` and `MAX_SCROLL_HTTP_TIMEOUT`
+    (`2_147_483.647 s`), validated before RPC dispatch without adding the
+    timeout to the selector or RPC params.
+- **Interpolated touch moves (`device`, `display`):**
+  - Added `Device::touch() -> Touch` (`down`, `move_to`, `move_steps`, `up`,
+    `sleep`, `ok`) and `DEFAULT_TOUCH_MOVE_INTERVAL` (`20 ms`) with per-display
+    position and rejection tracking shared across `Device` and `Device::display(id)`.
+  - Preserved subpixel `f64` coordinates via `abs_pos_f64` / `json_coord` and
+    rejected negative/non-finite coordinates.
+  - Cleared touch state for a released virtual display in
+    `Device::release_virtual_display`.
+- **Parity fixes vs upstream Python `3.16.0` (`selector`, `uiobject`, `input`, `device`, docs):**
+  - Added `Selector::clear_instance` (recursive); `UiObject::get` now clears
+    any existing `instance` before counting and errors on out-of-range negative
+    indexes (`#1252`).
+  - `Device::set_input_ime(true)` now waits for `AdbKeyboard` registration after
+    install and returns early when already active; `ime_send_keys`,
+    `ime_clear_text`, and `hide_keyboard` ensure the IME is active first.
+  - `Device::send_keys_clipboard` now verifies the clipboard write before
+    pasting on display 0 and routes secondary displays through `send_text` /
+    `set_text` without touching the global clipboard or IME.
+  - `parse_foreground_app` now combines preamble with visible task blocks (and
+    excludes hidden tasks) when `topResumedActivity` is printed before tasks.
+  - `Device::long_press` / `long_press_code` reject secondary displays instead
+    of injecting into global focus.
+  - Updated stale `u2.jar` / AdbKeyboard APK references in `README.md`.
+
 ## 0.2.0
 
 Upgrades the bundled device server/IME and ports `openatx/uiautomator2`

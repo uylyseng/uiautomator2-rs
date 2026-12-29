@@ -28,7 +28,9 @@ pub mod watcher;
 #[cfg(feature = "xpath")]
 pub mod xpath;
 
-pub use device::{connect_usb, connect_usb_with_timeout, Device};
+pub use device::{
+    connect_usb, connect_usb_with_timeout, Device, Touch, DEFAULT_TOUCH_MOVE_INTERVAL,
+};
 pub use display::{
     DisplayImePolicy, DisplayInfo, VirtualDisplayOptions, DEFAULT_VIRTUAL_DISPLAY_FLAGS,
     DISPLAY_FLAG_OWN_FOCUS, DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED, DISPLAY_FLAG_TRUSTED,

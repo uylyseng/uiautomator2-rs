@@ -1,6 +1,6 @@
 //! Virtual display and display IME policy APIs.
-//! Port of the `openatx/uiautomator2` `3.13.0–3.15.0` display management APIs
-//! targeting `u2.apk` `0.5.8`.
+//! Port of the `openatx/uiautomator2` `3.13.0–3.16.0` display management APIs
+//! targeting `u2.apk` `0.5.11`.
 
 use serde_json::{json, Value};
 
@@ -376,7 +376,11 @@ impl Device {
         let v = self
             .jsonrpc("releaseVirtualDisplay", json!([display_id]))
             .await?;
-        Ok(v.as_bool().unwrap_or(false))
+        let released = v.as_bool().unwrap_or(false);
+        if released {
+            self.clear_touch_state(display_id);
+        }
+        Ok(released)
     }
 }
 

@@ -2,6 +2,7 @@
 //! `_AppMixIn`), delegating to three backends: JSON-RPC (on-device server),
 //! `adb_device` (the `adbutils` handle), and `shell`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,176 @@ use crate::server::Server;
 use crate::settings::Settings;
 use crate::uiobject::UiObject;
 
+/// Default delay between successive interpolated `MOVE` events.
+pub const DEFAULT_TOUCH_MOVE_INTERVAL: Duration = Duration::from_millis(20);
+
+const ACTION_DOWN: i64 = 0;
+const ACTION_UP: i64 = 1;
+const ACTION_MOVE: i64 = 2;
+
+#[derive(Default)]
+struct TouchState {
+    positions: HashMap<i64, (f64, f64)>,
+    rejected: HashSet<i64>,
+}
+
+/// Interpolated single-pointer touch handle scoped to a [`Device`] (and its display).
+/// Mirrors `d.touch` / `d.display(n).touch` from `openatx/uiautomator2` `3.16.0`.
+#[derive(Clone)]
+pub struct Touch {
+    device: Device,
+}
+
+impl Touch {
+    /// Whether no touch injection was rejected on this display since its last `down`.
+    pub fn ok(&self) -> bool {
+        !self
+            .device
+            .touch_state
+            .lock()
+            .unwrap()
+            .rejected
+            .contains(&self.device.display_id)
+    }
+
+    async fn inject(&self, action: i64, x: f64, y: f64) -> Result<bool> {
+        let display_id = self.device.display_id;
+        // Invalidate the origin before the RPC so rejection or failure clears it.
+        let active = self
+            .device
+            .touch_state
+            .lock()
+            .unwrap()
+            .positions
+            .remove(&display_id)
+            .is_some();
+        let params = inject_touch_params_f64(action, x, y, display_id);
+        let result = self.device.jsonrpc("injectInputEvent", params).await?;
+        let accepted = result.as_bool().unwrap_or(true);
+        let mut state = self.device.touch_state.lock().unwrap();
+        if !accepted {
+            state.rejected.insert(display_id);
+        } else if action == ACTION_DOWN || (action == ACTION_MOVE && active) {
+            state.positions.insert(display_id, (x, y));
+        }
+        Ok(accepted)
+    }
+
+    /// Inject `ACTION_DOWN` at `(x, y)` (coords in `[0, 1)` are screen fractions).
+    pub async fn down(&self, x: f64, y: f64) -> Result<&Self> {
+        let (ax, ay) = self.device.abs_pos_f64(x, y).await?;
+        self.device
+            .touch_state
+            .lock()
+            .unwrap()
+            .rejected
+            .remove(&self.device.display_id);
+        let _ = self.inject(ACTION_DOWN, ax, ay).await?;
+        Ok(self)
+    }
+
+    /// Inject a single `ACTION_MOVE` to `(x, y)`.
+    pub async fn move_to(&self, x: f64, y: f64) -> Result<&Self> {
+        self.move_steps(x, y, 1, DEFAULT_TOUCH_MOVE_INTERVAL).await
+    }
+
+    /// Inject `steps` evenly spaced `ACTION_MOVE` events ending at `(x, y)`,
+    /// sleeping `interval` between successive events. When `steps > 1`, a
+    /// successful `down` on the same display is required first. Stops early
+    /// if an injection returns `false` (leaving `self.ok() == false`).
+    pub async fn move_steps(
+        &self,
+        x: f64,
+        y: f64,
+        steps: usize,
+        interval: Duration,
+    ) -> Result<&Self> {
+        if steps == 0 {
+            return Err(Error::RpcInvalid("steps must be a positive integer".into()));
+        }
+        let display_id = self.device.display_id;
+        let start = if steps > 1 {
+            let state = self.device.touch_state.lock().unwrap();
+            match state.positions.get(&display_id).copied() {
+                Some(pos) => Some(pos),
+                None if state.rejected.contains(&display_id) => {
+                    // A rejected down() must still let a chain reach up().
+                    return Ok(self);
+                }
+                None => {
+                    return Err(Error::RpcInvalid(format!(
+                        "move_steps() with steps > 1 requires a successful down() on display {display_id}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let (ax, ay) = self.device.abs_pos_f64(x, y).await?;
+        if let Some(s) = start {
+            for (px, py) in interpolate_touch_points(s, (ax, ay), steps) {
+                let accepted = self.inject(ACTION_MOVE, px, py).await?;
+                if !accepted {
+                    return Ok(self);
+                }
+                if !interval.is_zero() {
+                    tokio::time::sleep(interval).await;
+                }
+            }
+        }
+        let _ = self.inject(ACTION_MOVE, ax, ay).await?;
+        Ok(self)
+    }
+
+    /// Inject `ACTION_UP` at `(x, y)`.
+    pub async fn up(&self, x: f64, y: f64) -> Result<&Self> {
+        let (ax, ay) = self.device.abs_pos_f64(x, y).await?;
+        let _ = self.inject(ACTION_UP, ax, ay).await?;
+        Ok(self)
+    }
+
+    /// Pause between chained touch actions.
+    pub async fn sleep(&self, duration: Duration) -> &Self {
+        tokio::time::sleep(duration).await;
+        self
+    }
+}
+
+/// Compute the `steps - 1` intermediate points strictly between `start` and `end`.
+fn interpolate_touch_points(start: (f64, f64), end: (f64, f64), steps: usize) -> Vec<(f64, f64)> {
+    if steps <= 1 {
+        return Vec::new();
+    }
+    let (sx, sy) = start;
+    let (ex, ey) = end;
+    let denom = steps as f64;
+    (1..steps)
+        .map(|i| {
+            let t = i as f64 / denom;
+            (sx + (ex - sx) * t, sy + (ey - sy) * t)
+        })
+        .collect()
+}
+
+fn json_coord(v: f64) -> Value {
+    if v.is_finite() && v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+        json!(v as i64)
+    } else {
+        json!(v)
+    }
+}
+
+fn inject_touch_params_f64(action: i64, x: f64, y: f64, display_id: i64) -> Value {
+    let jx = json_coord(x);
+    let jy = json_coord(y);
+    if display_id == 0 {
+        json!([action, jx, jy, 0])
+    } else {
+        json!([action, jx, jy, 0, display_id])
+    }
+}
+
 /// Our own on-device helper packages, never touched by bulk app operations.
 const OUR_APPS: [&str; 3] = [
     "com.github.uiautomator",
@@ -30,6 +201,7 @@ const OUR_APPS: [&str; 3] = [
 pub struct Device {
     server: Arc<Server>,
     settings: Arc<Mutex<Settings>>,
+    touch_state: Arc<Mutex<TouchState>>,
     display_id: i64,
     #[cfg(feature = "xpath")]
     watcher: Arc<crate::watcher::WatcherState>,
@@ -41,6 +213,7 @@ impl Device {
         Self {
             server: Arc::new(server),
             settings: Arc::new(Mutex::new(Settings::default())),
+            touch_state: Arc::new(Mutex::new(TouchState::default())),
             display_id: 0,
             #[cfg(feature = "xpath")]
             watcher: Arc::new(crate::watcher::WatcherState::default()),
@@ -58,10 +231,17 @@ impl Device {
         Ok(Self {
             server: self.server.clone(),
             settings: self.settings.clone(),
+            touch_state: self.touch_state.clone(),
             display_id,
             #[cfg(feature = "xpath")]
             watcher: self.watcher.clone(),
         })
+    }
+
+    pub(crate) fn clear_touch_state(&self, display_id: i64) {
+        let mut state = self.touch_state.lock().unwrap();
+        state.positions.remove(&display_id);
+        state.rejected.remove(&display_id);
     }
 
     #[cfg(feature = "xpath")]
@@ -174,9 +354,14 @@ impl Device {
             })
     }
 
-    /// Convert possibly-fractional coords to absolute pixels (`pos_rel2abs`):
-    /// any value `< 1.0` is treated as a fraction of the screen.
-    pub(crate) async fn abs_pos(&self, x: f64, y: f64) -> Result<(i64, i64)> {
+    /// Convert possibly-fractional coords to absolute pixels as `f64` without
+    /// truncating subpixel coordinates (used by [`Touch`]).
+    pub(crate) async fn abs_pos_f64(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err(Error::RpcInvalid(format!(
+                "coordinates must be finite and >= 0, got ({x}, {y})"
+            )));
+        }
         let (mut ax, mut ay) = (x, y);
         if x < 1.0 || y < 1.0 {
             let (w, h) = self.window_size().await?;
@@ -187,6 +372,13 @@ impl Device {
                 ay = h as f64 * y;
             }
         }
+        Ok((ax, ay))
+    }
+
+    /// Convert possibly-fractional coords to absolute pixels (`pos_rel2abs`):
+    /// any value `< 1.0` is treated as a fraction of the screen.
+    pub(crate) async fn abs_pos(&self, x: f64, y: f64) -> Result<(i64, i64)> {
+        let (ax, ay) = self.abs_pos_f64(x, y).await?;
         Ok((ax as i64, ay as i64))
     }
 
@@ -353,34 +545,42 @@ impl Device {
         Ok(v.as_bool().unwrap_or(false))
     }
 
+    /// Return a chainable single-pointer [`Touch`] handle scoped to this display.
+    /// Touch state (last active coordinate and rejection status) is shared across
+    /// `d.touch()` and `d.display(n).touch()` handles for the same device.
+    pub fn touch(&self) -> Touch {
+        Touch {
+            device: self.clone(),
+        }
+    }
+
     /// Inject a low-level touch DOWN at (x, y) (`touch.down`).
     pub async fn touch_down(&self, x: f64, y: f64) -> Result<()> {
-        self.inject_touch(0, x, y).await
+        let _ = self.touch().down(x, y).await?;
+        Ok(())
     }
 
     /// Inject a low-level touch MOVE to (x, y) (`touch.move`).
     pub async fn touch_move(&self, x: f64, y: f64) -> Result<()> {
-        self.inject_touch(2, x, y).await
+        let _ = self.touch().move_to(x, y).await?;
+        Ok(())
     }
 
     /// Inject a low-level touch UP at (x, y) (`touch.up`).
     pub async fn touch_up(&self, x: f64, y: f64) -> Result<()> {
-        self.inject_touch(1, x, y).await
-    }
-
-    /// `injectInputEvent(action, x, y, 0[, display_id])` — DOWN=0, UP=1, MOVE=2.
-    async fn inject_touch(&self, action: i64, x: f64, y: f64) -> Result<()> {
-        let (ax, ay) = self.abs_pos(x, y).await?;
-        self.jsonrpc(
-            "injectInputEvent",
-            inject_touch_params(action, ax, ay, self.display_id),
-        )
-        .await?;
+        let _ = self.touch().up(x, y).await?;
         Ok(())
     }
 
     /// Long-press a named key via `input keyevent --longpress` (`long_press`).
+    /// Rejected on secondary displays because `input keyevent` follows global focus.
     pub async fn long_press(&self, key: &str) -> Result<()> {
+        if self.display_id != 0 {
+            return Err(Error::RpcInvalid(format!(
+                "long_press is not supported on secondary display {}",
+                self.display_id
+            )));
+        }
         let up = key.to_uppercase();
         self.adb()
             .shell(["input", "keyevent", "--longpress", up.as_str()])
@@ -389,7 +589,14 @@ impl Device {
     }
 
     /// Long-press a key code (`long_press`, int form).
+    /// Rejected on secondary displays because `input keyevent` follows global focus.
     pub async fn long_press_code(&self, key_code: i64) -> Result<()> {
+        if self.display_id != 0 {
+            return Err(Error::RpcInvalid(format!(
+                "long_press_code is not supported on secondary display {}",
+                self.display_id
+            )));
+        }
         let code = key_code.to_string();
         self.adb()
             .shell(["input", "keyevent", "--longpress", code.as_str()])
@@ -975,21 +1182,58 @@ fn select_display_section<'a>(
 fn parse_resumed_activity(text: &str) -> Option<RunningAppInfo> {
     static RESUMED_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:^|[^a-zA-Z0-9_])(?:topResumedActivity=|mResumedActivity:|ResumedActivity:)[ \t]*ActivityRecord\{[ \t]*[0-9a-f]+[ \t]+(?:u-?\d+[ \t]+)?(?P<package>[^\s/]+)/(?P<activity>[^\s}]+)",
+            r"(?:^|[^a-zA-Z0-9_])(?:topResumedActivity=|mResumedActivity:|ResumedActivity:)[ \t]*ActivityRecord\{[ \t]*(?P<record>[0-9a-f]+)[ \t]+(?:u-?\d+[ \t]+)?(?P<package>[^\s/]+)/(?P<activity>[^\s}]+)",
         )
         .unwrap()
     });
-    static PROC_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"app=ProcessRecord\{[ \t]*[0-9a-f]+[ \t]+(?P<pid>\d+):(?P<process>[^\s/]+)")
+    static HISTORY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*(?:\*[ \t]*)?Hist[ \t]+#\d+:[ \t]*ActivityRecord\{[ \t]*([0-9a-f]+)\b")
             .unwrap()
+    });
+    static PROC_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)(?:(?P<app>app=)|^[ \t]*)ProcessRecord\{[ \t]*[0-9a-f]+[ \t]+(?P<pid>\d+):(?P<process>[^\s/]+)",
+        )
+        .unwrap()
     });
 
     let m = RESUMED_RE.captures(text)?;
+    let record = m.name("record")?.as_str();
     let package = m.name("package")?.as_str().to_string();
     let activity = m.name("activity")?.as_str().to_string();
+
+    // Several activities of the same package can run in different processes.
+    // Match the resumed ActivityRecord ID within Hist entries when present.
+    let history: Vec<(&str, usize, usize)> = HISTORY_RE
+        .captures_iter(text)
+        .filter_map(|cap| {
+            let full = cap.get(0)?;
+            let id = cap.get(1)?.as_str();
+            Some((id, full.start(), full.end()))
+        })
+        .collect();
+    let has_history = !history.is_empty();
+    let pid_text = if has_history {
+        history
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _, _))| *id == record)
+            .map(|(idx, (_, _, end))| {
+                let next_start = history.get(idx + 1).map_or(text.len(), |(_, s, _)| *s);
+                &text[*end..next_start]
+            })
+            .unwrap_or("")
+    } else {
+        text
+    };
+
     let mut pid = 0i64;
     let proc_prefix = format!("{package}:");
-    for cap in PROC_RE.captures_iter(text) {
+    for cap in PROC_RE.captures_iter(pid_text) {
+        // Only a matching Hist entry identifies a bare ProcessRecord as the app.
+        if !has_history && cap.name("app").is_none() {
+            continue;
+        }
         let name = cap.name("process").map_or("", |x| x.as_str());
         if name == package || name.starts_with(&proc_prefix) {
             if let Some(p) = cap.name("pid").and_then(|x| x.as_str().parse::<i64>().ok()) {
@@ -1039,7 +1283,16 @@ pub(crate) fn parse_foreground_app(output: &str, target_display: i64) -> Option<
                     return Some(info);
                 }
             }
-            return parse_resumed_activity(preamble);
+            // Android 13/14 prints topResumedActivity in the preamble while the
+            // Hist/ProcessRecord entry may live in a visible task block.
+            let mut combined = String::with_capacity(
+                preamble.len() + candidates.iter().map(|b| b.len()).sum::<usize>(),
+            );
+            combined.push_str(preamble);
+            for block in &candidates {
+                combined.push_str(block);
+            }
+            return parse_resumed_activity(&combined);
         }
         if let Some(info) = parse_resumed_activity(blocks[0]) {
             return Some(info);
@@ -1108,6 +1361,53 @@ Display #0 (activities from top to bottom):
     }
 
     #[test]
+    fn parse_foreground_app_reads_pid_from_matching_history_entry() {
+        let dump = r#"
+    mResumedActivity: ActivityRecord{abc u0 com.example/.Main t1}
+    mRootProcess=ProcessRecord{aaa 100:com.example/u0a123}
+    Hist #1: ActivityRecord{def u0 com.example/.Other t1}
+      app=ProcessRecord{aaa 100:com.example/u0a123}
+    Hist #0: ActivityRecord{abc u0 com.example/.Main t1}
+      ProcessRecord{bbb 200:com.example:ui/u0a123}
+"#;
+        let info = parse_foreground_app(dump, 0).unwrap();
+        assert_eq!(info.package, "com.example");
+        assert_eq!(info.activity, ".Main");
+        assert_eq!(info.pid, 200);
+
+        let missing = r#"
+    mResumedActivity: ActivityRecord{abc u0 com.example/.Main t1}
+    Hist #0: ActivityRecord{def u0 com.example/.Other t1}
+      app=ProcessRecord{aaa 100:com.example/u0a123}
+"#;
+        assert_eq!(parse_foreground_app(missing, 0).unwrap().pid, 0);
+
+        let no_history = r#"
+    mResumedActivity: ActivityRecord{abc u0 com.example/.Main t1}
+    ProcessRecord{aaa 100:com.example/u0a123}
+    app=ProcessRecord{bbb 200:com.example:ui/u0a123}
+"#;
+        assert_eq!(parse_foreground_app(no_history, 0).unwrap().pid, 200);
+
+        let preamble_and_visible_task = r#"
+Display #0 (activities from top to bottom):
+  topResumedActivity=ActivityRecord{abc u0 com.example/.Main t1}
+  * Task{1 #1 visible=false}
+    Hist #1: ActivityRecord{abc u0 com.example/.Main t1}
+      ProcessRecord{dead 999:com.example/u0a123}
+  * Task{2 #2 visible=true}
+    Hist #0: ActivityRecord{abc u0 com.example/.Main t1}
+      ProcessRecord{beef 321:com.example/u0a123}
+"#;
+        assert_eq!(
+            parse_foreground_app(preamble_and_visible_task, 0)
+                .unwrap()
+                .pid,
+            321
+        );
+    }
+
+    #[test]
     fn parse_foreground_app_returns_none_when_all_hidden() {
         let dump = r#"
 Display #0 (activities from top to bottom):
@@ -1147,5 +1447,26 @@ Display #0 (activities from top to bottom):
         assert_eq!(swipe_params(1, 2, 3, 4, 55, 5), json!([1, 2, 3, 4, 55, 5]));
         assert_eq!(inject_touch_params(0, 10, 20, 0), json!([0, 10, 20, 0]));
         assert_eq!(inject_touch_params(0, 10, 20, 5), json!([0, 10, 20, 0, 5]));
+        assert_eq!(
+            inject_touch_params_f64(2, 0.5, 20.5, 5),
+            json!([2, 0.5, 20.5, 0, 5])
+        );
+        assert_eq!(
+            inject_touch_params_f64(0, 360.0, 2100.0, 0),
+            json!([0, 360, 2100, 0])
+        );
+    }
+
+    #[test]
+    fn interpolates_touch_move_points() {
+        assert!(interpolate_touch_points((0.0, 0.0), (10.0, 20.0), 1).is_empty());
+        assert_eq!(
+            interpolate_touch_points((360.0, 960.0), (180.0, 320.0), 4),
+            vec![(315.0, 800.0), (270.0, 640.0), (225.0, 480.0)]
+        );
+        assert_eq!(
+            interpolate_touch_points((0.0, 20.0), (1.0, 21.0), 2),
+            vec![(0.5, 20.5)]
+        );
     }
 }

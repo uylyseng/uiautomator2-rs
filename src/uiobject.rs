@@ -69,6 +69,25 @@ impl UiObject {
         self.device.jsonrpc(method, Value::Array(params)).await
     }
 
+    async fn rpc_with_timeout(
+        &self,
+        method: &str,
+        mut extra: Vec<Value>,
+        http_timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let mut params = vec![self.sel()];
+        params.append(&mut extra);
+        match http_timeout {
+            Some(t) => {
+                let t = validate_scroll_http_timeout(t)?;
+                self.device
+                    .jsonrpc_timeout(method, Value::Array(params), t)
+                    .await
+            }
+            None => self.device.jsonrpc(method, Value::Array(params)).await,
+        }
+    }
+
     // ---- query ---------------------------------------------------------------
 
     /// Whether at least one matching element exists (`exist`).
@@ -296,20 +315,24 @@ impl UiObject {
     }
 
     /// Select a specific instance by index (`__getitem__`). Negative indexes
-    /// count from the end (resolved via `count`). Requires a built selector.
+    /// count from the end after clearing any existing `instance` (matching
+    /// upstream `3.11.2` / `#1252`), erroring if out of range.
     pub async fn get(&self, index: i64) -> Result<UiObject> {
-        let base = self
+        let mut sel = self
             .built()
             .ok_or_else(|| {
                 Error::UiObjectNotFound("index unsupported on child_by_* result".into())
             })?
             .clone();
         let idx = if index < 0 {
-            self.count().await? + index
+            sel.clear_instance();
+            let count = UiObject::new(self.device.clone(), sel.clone())
+                .count()
+                .await?;
+            resolve_negative_index(index, count)?
         } else {
             index
         };
-        let mut sel = base;
         sel.update_instance(idx);
         Ok(UiObject::new(self.device.clone(), sel))
     }
@@ -519,11 +542,12 @@ impl UiObject {
         }
     }
 
-    /// Fluent scroll builder (`scroll`): `obj.scroll().to_end(500).await`.
+    /// Fluent scroll builder (`scroll`): `obj.scroll().to_end(500, None).await`.
     pub fn scroll(&self) -> Scroll {
         Scroll {
             obj: self.clone(),
             vertical: true,
+            http_timeout: None,
         }
     }
 
@@ -680,10 +704,25 @@ impl Fling {
     }
 }
 
+/// Maximum per-request scroll HTTP timeout (signed 32-bit milliseconds, matching
+/// upstream `uiautomator2/_selector.py`).
+pub const MAX_SCROLL_HTTP_TIMEOUT: Duration = Duration::from_millis(i32::MAX as u64);
+
+fn validate_scroll_http_timeout(timeout: Duration) -> Result<Duration> {
+    if timeout.is_zero() || timeout > MAX_SCROLL_HTTP_TIMEOUT {
+        return Err(Error::RpcInvalid(format!(
+            "http_timeout must be > 0 and at most {:.3} seconds",
+            MAX_SCROLL_HTTP_TIMEOUT.as_secs_f64()
+        )));
+    }
+    Ok(timeout)
+}
+
 /// Fluent scroll builder (`_Scroll`).
 pub struct Scroll {
     obj: UiObject,
     vertical: bool,
+    http_timeout: Option<Duration>,
 }
 
 impl Scroll {
@@ -697,28 +736,118 @@ impl Scroll {
         self.vertical = true;
         self
     }
+    /// Override the per-request HTTP timeout for this scroll action (kept out of
+    /// the selector and RPC arguments). Must be positive and at most
+    /// [`MAX_SCROLL_HTTP_TIMEOUT`] (2147483.647 s).
+    pub fn http_timeout(mut self, timeout: Duration) -> Self {
+        self.http_timeout = Some(timeout);
+        self
+    }
     /// Scroll forward.
     pub async fn forward(&self, steps: Option<u32>) -> Result<bool> {
-        self.obj.scroll_forward(self.vertical, steps).await
+        Ok(self
+            .obj
+            .rpc_with_timeout(
+                "scrollForward",
+                vec![json!(self.vertical), json!(steps.unwrap_or(SCROLL_STEPS))],
+                self.http_timeout,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false))
     }
     /// Scroll backward.
     pub async fn backward(&self, steps: Option<u32>) -> Result<bool> {
-        self.obj.scroll_backward(self.vertical, steps).await
+        Ok(self
+            .obj
+            .rpc_with_timeout(
+                "scrollBackward",
+                vec![json!(self.vertical), json!(steps.unwrap_or(SCROLL_STEPS))],
+                self.http_timeout,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false))
     }
     /// Scroll to the beginning.
     pub async fn to_beginning(&self, max_swipes: u32, steps: Option<u32>) -> Result<bool> {
-        self.obj
-            .scroll_to_beginning(self.vertical, max_swipes, steps)
-            .await
+        Ok(self
+            .obj
+            .rpc_with_timeout(
+                "scrollToBeginning",
+                vec![
+                    json!(self.vertical),
+                    json!(max_swipes),
+                    json!(steps.unwrap_or(SCROLL_STEPS)),
+                ],
+                self.http_timeout,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false))
     }
     /// Scroll to the end.
     pub async fn to_end(&self, max_swipes: u32, steps: Option<u32>) -> Result<bool> {
-        self.obj
-            .scroll_to_end(self.vertical, max_swipes, steps)
-            .await
+        Ok(self
+            .obj
+            .rpc_with_timeout(
+                "scrollToEnd",
+                vec![
+                    json!(self.vertical),
+                    json!(max_swipes),
+                    json!(steps.unwrap_or(SCROLL_STEPS)),
+                ],
+                self.http_timeout,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false))
     }
     /// Scroll until `target` is visible.
     pub async fn to(&self, target: Selector) -> Result<bool> {
-        self.obj.scroll_to(target, self.vertical).await
+        Ok(self
+            .obj
+            .rpc_with_timeout(
+                "scrollTo",
+                vec![target.to_value(), json!(self.vertical)],
+                self.http_timeout,
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false))
+    }
+}
+
+fn resolve_negative_index(index: i64, count: i64) -> Result<i64> {
+    let resolved = count + index;
+    if resolved < 0 {
+        return Err(Error::UiObjectNotFound(format!(
+            "index {index} is out of range, {count} elements match"
+        )));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_scroll_http_timeout() {
+        assert!(validate_scroll_http_timeout(Duration::from_millis(1)).is_ok());
+        assert!(validate_scroll_http_timeout(MAX_SCROLL_HTTP_TIMEOUT).is_ok());
+        assert!(validate_scroll_http_timeout(Duration::ZERO).is_err());
+        assert!(
+            validate_scroll_http_timeout(MAX_SCROLL_HTTP_TIMEOUT + Duration::from_millis(1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolves_negative_index_with_bounds_check() {
+        assert_eq!(resolve_negative_index(-1, 3).unwrap(), 2);
+        assert_eq!(resolve_negative_index(-3, 3).unwrap(), 0);
+        assert!(resolve_negative_index(-4, 3).is_err());
+        assert!(resolve_negative_index(-1, 0).is_err());
     }
 }

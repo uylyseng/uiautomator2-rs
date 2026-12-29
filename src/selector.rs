@@ -90,6 +90,19 @@ impl Selector {
         }
     }
 
+    /// Remove `instance` from the last child selector, or from self if none
+    /// (`clear_instance`).
+    pub fn clear_instance(&mut self) {
+        if let Some(last) = self.child_or_sibling_selector.last_mut() {
+            last.clear_instance();
+        } else {
+            self.fields.remove("instance");
+            if let Some(bit) = mask_bit("instance") {
+                self.mask &= !bit;
+            }
+        }
+    }
+
     /// Serialize to the device JSON shape.
     pub fn to_value(&self) -> Value {
         let mut m = self.fields.clone();
@@ -233,5 +246,23 @@ mod tests {
         let v = sel.to_value();
         assert_eq!(v["displayId"], json!(5));
         assert_eq!(v["mask"], json!(0x01));
+    }
+
+    #[test]
+    fn clear_instance_clears_field_and_mask() {
+        let mut sel = Selector::new().text("Item").instance(2);
+        assert_eq!(sel.to_value()["mask"], json!(0x01 | 0x01000000));
+        sel.clear_instance();
+        let v = sel.to_value();
+        assert!(v.get("instance").is_none());
+        assert_eq!(v["mask"], json!(0x01));
+
+        let mut nested = Selector::new()
+            .class_name("android.widget.ListView")
+            .child(Selector::new().text("Row").instance(3));
+        nested.clear_instance();
+        let nv = nested.to_value();
+        assert!(nv["childOrSiblingSelector"][0].get("instance").is_none());
+        assert_eq!(nv["childOrSiblingSelector"][0]["mask"], json!(0x01));
     }
 }

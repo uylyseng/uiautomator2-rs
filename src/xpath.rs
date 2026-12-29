@@ -113,9 +113,10 @@ pub struct XmlElement {
 }
 
 impl XmlElement {
-    /// Bounds `(left, top, right, bottom)` parsed from `bounds="[l,t][r,b]"`.
+    /// Bounds `(left, top, right, bottom)` parsed from `bounds="[l,t][r,b]"`,
+    /// preserving negative coordinates for partially off-screen windows.
     pub fn bounds(&self) -> Option<(i64, i64, i64, i64)> {
-        static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+        static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-?\d+").unwrap());
         let b = self.attrs.get("bounds")?;
         let nums: Vec<i64> = NUM
             .find_iter(b)
@@ -128,10 +129,25 @@ impl XmlElement {
         }
     }
 
+    /// Point at fractional offsets `(px, py)` across width and height, truncating
+    /// toward zero to match `UiObject::center` / upstream `XMLElement.offset`.
+    pub fn offset(&self, px: f64, py: f64) -> Option<(i64, i64)> {
+        let (l, t, r, b) = self.bounds()?;
+        let x = l + ((r - l) as f64 * px) as i64;
+        let y = t + ((b - t) as f64 * py) as i64;
+        Some((x, y))
+    }
+
     /// Center point.
     pub fn center(&self) -> Option<(i64, i64)> {
-        let (l, t, r, b) = self.bounds()?;
-        Some(((l + r) / 2, (t + b) / 2))
+        self.offset(0.5, 0.5)
+    }
+
+    /// Point at optional fractional `offset` (default `(0.5, 0.5)`), matching
+    /// upstream `XMLElement.center(offset=...)`.
+    pub fn center_offset(&self, offset: Option<(f64, f64)>) -> Option<(i64, i64)> {
+        let (px, py) = offset.unwrap_or((0.5, 0.5));
+        self.offset(px, py)
     }
 
     /// The `text` attribute.
@@ -475,6 +491,25 @@ mod tests {
         let els = find("//android.widget.Button");
         assert_eq!(els[0].bounds(), Some((10, 20, 100, 80)));
         assert_eq!(els[0].center(), Some((55, 50)));
+        assert_eq!(els[0].center_offset(None), Some((55, 50)));
+        assert_eq!(els[0].center_offset(Some((0.0, 0.0))), Some((10, 20)));
+        assert_eq!(els[0].center_offset(Some((1.0, 1.0))), Some((100, 80)));
+    }
+
+    #[test]
+    fn bounds_preserve_negative_coords_and_offset_truncates() {
+        let src = PageSource::parse(
+            r#"<display><window bounds="[-20,-10][100,50]"/><node class="TextView" bounds="[11,23][112,74]"/></display>"#,
+        )
+        .unwrap();
+        let win = src.query("//window").unwrap();
+        assert_eq!(win[0].bounds(), Some((-20, -10, 100, 50)));
+        assert_eq!(win[0].center(), Some((40, 20)));
+
+        let tv = src.query("//TextView").unwrap();
+        assert_eq!(tv[0].center(), Some((61, 48)));
+        assert_eq!(tv[0].offset(0.5, 0.25), Some((61, 35)));
+        assert_eq!(tv[0].center_offset(Some((0.5, 0.25))), Some((61, 35)));
     }
 
     #[test]

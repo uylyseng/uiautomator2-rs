@@ -79,6 +79,9 @@ impl Device {
         if !list.contains(IME_ID) || installed_ver.as_deref() != Some(U2_APK_VERSION) {
             self.setup_ime().await?;
         }
+        if self.current_ime().await? == IME_ID {
+            return Ok(());
+        }
         self.adb().shell(["ime", "enable", IME_ID]).await?;
         self.adb().shell(["ime", "set", IME_ID]).await?;
         self.adb()
@@ -121,7 +124,16 @@ impl Device {
         };
         let _ = tokio::fs::remove_file(&path).await;
         res?;
-        Ok(())
+        // Wait for the IME service to register (mirrors upstream `_setup_ime`).
+        for _ in 0..10 {
+            if let Ok(list) = self.adb().shell(["ime", "list", "-s", "-a"]).await {
+                if list.contains(IME_ID) {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Err(Error::InputIme("install AdbKeyboard ime failed".into()))
     }
 
     async fn wait_ime_ready(&self) -> Result<()> {
@@ -183,32 +195,40 @@ impl Device {
         }
     }
 
-    /// Type `text` via the IME (`send_keys`). Base64-encodes the text, then hides
-    /// the keyboard. Falls back to the JSON-RPC `setText` on a focused field.
+    /// Type `text` via the IME (`send_keys`). Ensures AdbKeyboard is active,
+    /// base64-encodes the text, then hides the keyboard. Falls back to the
+    /// JSON-RPC `setText` on a focused field if broadcasting fails.
     pub async fn ime_send_keys(&self, text: &str) -> Result<()> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-        match self.broadcast(ACTION_INPUT, &[("text", &b64)]).await {
-            Ok(_) => {
-                let _ = self.broadcast(ACTION_HIDE, &[]).await;
-                Ok(())
-            }
-            Err(_) => {
+        let res = async {
+            self.set_input_ime(true).await?;
+            self.broadcast(ACTION_INPUT, &[("text", &b64)]).await?;
+            let _ = self.broadcast(ACTION_HIDE, &[]).await;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => Ok(()),
+            Err(Error::AdbBroadcast(_)) => {
                 // Fallback: set text on the focused element via JSON-RPC.
                 self.find(Selector::new().focused(true))
                     .set_text(text)
                     .await
             }
+            Err(e) => Err(e),
         }
     }
 
     /// Clear the focused field via the IME (`clear_text`).
     pub async fn ime_clear_text(&self) -> Result<()> {
+        self.set_input_ime(true).await?;
         self.broadcast(ACTION_CLEAR, &[]).await?;
         Ok(())
     }
 
     /// Hide the soft keyboard (`hide_keyboard`).
     pub async fn hide_keyboard(&self) -> Result<()> {
+        self.set_input_ime(true).await?;
         self.broadcast(ACTION_HIDE, &[]).await?;
         Ok(())
     }
@@ -225,12 +245,30 @@ impl Device {
         }
     }
 
-    /// Type `text` via clipboard + `pasteClipboard` on display 0, restoring the
-    /// previous clipboard afterward (mirrors Python `Device.send_keys` on display 0).
+    /// Type `text` via clipboard + `pasteClipboard` on display 0, verifying
+    /// clipboard write and restoring the previous clipboard afterward.
+    /// On secondary displays, avoids touching the global clipboard/IME: sends
+    /// printable ASCII through `send_text` (clearing first and falling back to
+    /// `set_text`), or uses `set_text` directly otherwise.
     pub async fn send_keys_clipboard(&self, text: &str) -> Result<()> {
+        if self.display_id() != 0 {
+            let field = self.find(Selector::new().focused(true));
+            let is_printable_ascii = text.bytes().all(|b| (0x20..=0x7e).contains(&b));
+            if is_printable_ascii {
+                field.set_text("").await?;
+                if self.send_text(text).await.unwrap_or(false) {
+                    return Ok(());
+                }
+            }
+            return field.set_text(text).await;
+        }
         let previous = self.clipboard().await.unwrap_or_default();
         self.set_clipboard(text, None).await?;
-        let paste_res = self.jsonrpc("pasteClipboard", serde_json::json!([])).await;
+        let paste_res = match self.clipboard().await {
+            Ok(actual) if actual == text => self.jsonrpc("pasteClipboard", serde_json::json!([])).await,
+            Ok(_) => Err(Error::InputIme("setClipboard failed".into())),
+            Err(e) => Err(e),
+        };
         if paste_res.is_ok() && !text.is_empty() {
             let deadline = Instant::now() + Duration::from_secs(1);
             loop {
