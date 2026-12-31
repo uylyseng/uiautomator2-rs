@@ -152,6 +152,135 @@ impl Touch {
         tokio::time::sleep(duration).await;
         self
     }
+
+    /// Perform W3C WebDriver pointer actions on this handle's display.
+    /// Delegates to [`Device::perform_actions`].
+    pub async fn perform_actions(&self, actions: Value) -> Result<bool> {
+        self.device.perform_actions(actions).await
+    }
+
+    /// Perform a multi-pointer gesture on this handle's display.
+    /// Delegates to [`Device::perform_multi_pointer_gesture`].
+    pub async fn perform_multi_pointer_gesture(&self, gestures: &[Vec<(f64, f64)>]) -> Result<bool> {
+        self.device.perform_multi_pointer_gesture(gestures).await
+    }
+}
+
+fn gestures_to_w3c_actions(gestures: &[Vec<(f64, f64)>]) -> Result<Value> {
+    if gestures.len() < 2 {
+        return Err(Error::RpcInvalid(
+            "gestures must provide at least 2 pointers".into(),
+        ));
+    }
+    let mut max_steps = 0usize;
+    for path in gestures {
+        if path.is_empty() {
+            return Err(Error::RpcInvalid(
+                "each pointer trajectory needs at least one point".into(),
+            ));
+        }
+        for &(x, y) in path {
+            if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+                return Err(Error::RpcInvalid(format!(
+                    "coordinates must be finite and >= 0, got ({x}, {y})"
+                )));
+            }
+        }
+        max_steps = max_steps.max(path.len());
+    }
+    let sources: Vec<Value> = gestures
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let mut steps = Vec::with_capacity(max_steps + 2);
+            steps.push(json!({
+                "type": "pointerMove",
+                "duration": 0,
+                "x": path[0].0,
+                "y": path[0].1,
+            }));
+            steps.push(json!({"type": "pointerDown", "button": 0}));
+            for step_index in 1..max_steps {
+                if let Some(&(x, y)) = path.get(step_index) {
+                    steps.push(json!({
+                        "type": "pointerMove",
+                        "duration": 5,
+                        "x": x,
+                        "y": y,
+                    }));
+                } else {
+                    steps.push(json!({"type": "pause", "duration": 5}));
+                }
+            }
+            steps.push(json!({"type": "pointerUp", "button": 0}));
+            json!({
+                "type": "pointer",
+                "id": format!("finger{}", index + 1),
+                "parameters": {"pointerType": "touch"},
+                "actions": steps,
+            })
+        })
+        .collect();
+    Ok(Value::Array(sources))
+}
+
+fn parse_pointer_gestures(items: &[Value]) -> Result<Vec<Vec<(f64, f64)>>> {
+    if items.len() < 2 {
+        return Err(Error::RpcInvalid(
+            "gestures must provide at least 2 pointers".into(),
+        ));
+    }
+    let mut gestures = Vec::with_capacity(items.len());
+    for pointer in items {
+        let points = pointer.as_array().ok_or_else(|| {
+            Error::RpcInvalid("each pointer trajectory must be a sequence of (x, y) points".into())
+        })?;
+        if points.is_empty() {
+            return Err(Error::RpcInvalid(
+                "each pointer trajectory needs at least one point".into(),
+            ));
+        }
+        let mut path = Vec::with_capacity(points.len());
+        for point in points {
+            let pair = point
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or_else(|| Error::RpcInvalid("each point must be an (x, y) pair".into()))?;
+            let x = pair[0]
+                .as_f64()
+                .ok_or_else(|| Error::RpcInvalid("each point must be an (x, y) pair".into()))?;
+            let y = pair[1]
+                .as_f64()
+                .ok_or_else(|| Error::RpcInvalid("each point must be an (x, y) pair".into()))?;
+            path.push((x, y));
+        }
+        gestures.push(path);
+    }
+    Ok(gestures)
+}
+
+fn validate_w3c_sources(value: &Value) -> Result<&[Value]> {
+    let sources = value
+        .as_array()
+        .ok_or_else(|| Error::RpcInvalid("actions must be a list of W3C action sources".into()))?;
+    if sources.is_empty() {
+        return Err(Error::RpcInvalid("actions must not be empty".into()));
+    }
+    for source in sources {
+        let obj = source
+            .as_object()
+            .ok_or_else(|| Error::RpcInvalid("each W3C action source must be an object".into()))?;
+        let steps = obj
+            .get("actions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::RpcInvalid("each W3C action source needs an actions list".into())
+            })?;
+        if !steps.iter().all(Value::is_object) {
+            return Err(Error::RpcInvalid("each W3C action must be an object".into()));
+        }
+    }
+    Ok(sources)
 }
 
 /// Compute the `steps - 1` intermediate points strictly between `start` and `end`.
@@ -570,6 +699,133 @@ impl Device {
     pub async fn touch_up(&self, x: f64, y: f64) -> Result<()> {
         let _ = self.touch().up(x, y).await?;
         Ok(())
+    }
+
+    async fn convert_action_sources(
+        &self,
+        sources: &[Value],
+        cached_size: &mut Option<(u32, u32)>,
+    ) -> Result<Value> {
+        let mut out = Vec::with_capacity(sources.len());
+        for source in sources {
+            let mut src_map = source.as_object().expect("validated object").clone();
+            let raw_steps = src_map
+                .get("actions")
+                .and_then(Value::as_array)
+                .expect("validated actions list");
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            for step in raw_steps {
+                let mut step_map = step.as_object().expect("validated step object").clone();
+                if step_map.get("type").and_then(Value::as_str) == Some("pointerMove")
+                    && step_map.contains_key("x")
+                    && step_map.contains_key("y")
+                {
+                    let x = step_map.get("x").and_then(Value::as_f64).ok_or_else(|| {
+                        Error::RpcInvalid("pointerMove x/y must be numbers".into())
+                    })?;
+                    let y = step_map.get("y").and_then(Value::as_f64).ok_or_else(|| {
+                        Error::RpcInvalid("pointerMove x/y must be numbers".into())
+                    })?;
+                    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+                        return Err(Error::RpcInvalid(format!(
+                            "coordinates must be finite and >= 0, got ({x}, {y})"
+                        )));
+                    }
+                    let (mut ax, mut ay) = (x, y);
+                    if x < 1.0 || y < 1.0 {
+                        let (w, h) = match *cached_size {
+                            Some(s) => s,
+                            None => {
+                                let s = self.window_size().await?;
+                                *cached_size = Some(s);
+                                s
+                            }
+                        };
+                        if x < 1.0 {
+                            ax = w as f64 * x;
+                        }
+                        if y < 1.0 {
+                            ay = h as f64 * y;
+                        }
+                    }
+                    step_map.insert("x".into(), json!(ax as i64));
+                    step_map.insert("y".into(), json!(ay as i64));
+                }
+                steps.push(Value::Object(step_map));
+            }
+            src_map.insert("actions".into(), Value::Array(steps));
+            out.push(Value::Object(src_map));
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// Perform W3C WebDriver pointer actions on this handle's display
+    /// (`performActions`, requires `u2.apk` >= `0.5.12`).
+    ///
+    /// Accepts a W3C actions array (`[{"type": "pointer", ...}]`), an object
+    /// with an `"actions"` key (`{"actions": [...]}`), or pointer trajectories
+    /// (`[[[x, y], ...], ...]`). Coordinates below `1.0` are resolved as
+    /// fractions of the target display size.
+    pub async fn perform_actions(&self, actions: Value) -> Result<bool> {
+        let mut cached_size = None;
+        let prepared = match actions {
+            Value::Object(mut body) => {
+                let raw_sources = body.get("actions").ok_or_else(|| {
+                    Error::RpcInvalid("actions object must contain an actions key".into())
+                })?;
+                let sources = validate_w3c_sources(raw_sources)?;
+                let converted = self.convert_action_sources(sources, &mut cached_size).await?;
+                body.insert("actions".into(), converted);
+                Value::Object(body)
+            }
+            Value::Array(items) => {
+                if items.is_empty() {
+                    return Err(Error::RpcInvalid("actions must not be empty".into()));
+                }
+                if items[0].is_object() {
+                    let raw = Value::Array(items);
+                    let sources = validate_w3c_sources(&raw)?;
+                    self.convert_action_sources(sources, &mut cached_size).await?
+                } else {
+                    let gestures = parse_pointer_gestures(&items)?;
+                    let w3c = gestures_to_w3c_actions(&gestures)?;
+                    let sources = validate_w3c_sources(&w3c)?;
+                    self.convert_action_sources(sources, &mut cached_size).await?
+                }
+            }
+            _ => {
+                return Err(Error::RpcInvalid(
+                    "actions must be a W3C actions list or gesture trajectories".into(),
+                ));
+            }
+        };
+        let params = if self.display_id == 0 {
+            json!([prepared])
+        } else {
+            json!([prepared, self.display_id])
+        };
+        match self.jsonrpc("performActions", params).await {
+            Ok(v) => Ok(v.as_bool().unwrap_or(false)),
+            Err(Error::RpcUnknown { message, data })
+                if message.contains("-32601") || message.contains("Method not found") =>
+            {
+                Err(Error::RpcUnknown {
+                    message: format!(
+                        "performActions is not supported by the installed u2.apk; \
+                         upgrade it with `u2 init` ({message})"
+                    ),
+                    data,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Perform a multi-touch gesture on this handle's display from one
+    /// `(x, y)` trajectory per pointer (`perform_multi_pointer_gesture`).
+    pub async fn perform_multi_pointer_gesture(&self, gestures: &[Vec<(f64, f64)>]) -> Result<bool> {
+        let w3c = gestures_to_w3c_actions(gestures)?;
+        self.perform_actions(w3c).await
     }
 
     /// Long-press a named key via `input keyevent --longpress` (`long_press`).
@@ -1468,5 +1724,354 @@ Display #0 (activities from top to bottom):
             interpolate_touch_points((0.0, 20.0), (1.0, 21.0), 2),
             vec![(0.5, 20.5)]
         );
+    }
+
+    async fn read_adb_cmd(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut len_buf = [0u8; 4];
+        sock.read_exact(&mut len_buf).await.unwrap();
+        let len = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+        let mut buf = vec![0u8; len];
+        sock.read_exact(&mut buf).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    async fn read_http_req(sock: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header = std::str::from_utf8(&buf[..header_end]).unwrap();
+        let mut lines = header.split("\r\n");
+        let mut first = lines.next().unwrap().split_whitespace();
+        let method = first.next().unwrap().to_string();
+        let path = first.next().unwrap().to_string();
+        let content_len = lines
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        (
+            method,
+            path,
+            buf[header_end..header_end + content_len].to_vec(),
+        )
+    }
+
+    async fn write_http_ok(sock: &mut tokio::net::TcpStream, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(body).await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockPerformReply {
+        Ok(bool),
+        MethodNotFound,
+    }
+
+    async fn spawn_mock_touch_device(
+        reply_mode: MockPerformReply,
+    ) -> (
+        Device,
+        Arc<Mutex<Vec<(String, Value)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_srv.clone();
+                tokio::spawn(async move {
+                    let cmd = read_adb_cmd(&mut sock).await;
+                    if cmd == "host:version" {
+                        sock.write_all(b"OKAY00040029").await.unwrap();
+                        return;
+                    }
+                    if !cmd.starts_with("host:tport:serial:") {
+                        return;
+                    }
+                    sock.write_all(b"OKAY").await.unwrap();
+                    sock.write_all(&1u64.to_le_bytes()).await.unwrap();
+                    let sub = read_adb_cmd(&mut sock).await;
+                    if sub == "sync:" {
+                        sock.write_all(b"OKAY").await.unwrap();
+                        let mut tag = [0u8; 4];
+                        sock.read_exact(&mut tag).await.unwrap();
+                        assert_eq!(&tag, b"STAT");
+                        let mut len_buf = [0u8; 4];
+                        sock.read_exact(&mut len_buf).await.unwrap();
+                        let path_len = u32::from_le_bytes(len_buf) as usize;
+                        let mut path_buf = vec![0u8; path_len];
+                        sock.read_exact(&mut path_buf).await.unwrap();
+                        let mut reply = Vec::with_capacity(16);
+                        reply.extend_from_slice(b"STAT");
+                        reply.extend_from_slice(&0o100644u32.to_le_bytes());
+                        reply
+                            .extend_from_slice(&(crate::server::U2_APK.len() as u32).to_le_bytes());
+                        reply.extend_from_slice(&1u32.to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                        return;
+                    }
+                    if !sub.starts_with("tcp:") {
+                        return;
+                    }
+                    sock.write_all(b"OKAY").await.unwrap();
+                    let (http_method, http_path, body) = read_http_req(&mut sock).await;
+                    if http_method == "GET" && http_path == "/ping" {
+                        write_http_ok(&mut sock, b"pong").await;
+                        return;
+                    }
+                    if http_method == "POST" && http_path == "/jsonrpc/0" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let method = req["method"].as_str().unwrap().to_string();
+                        let params = req["params"].clone();
+                        calls.lock().unwrap().push((method.clone(), params));
+                        let resp_val = match method.as_str() {
+                            "deviceInfo" => json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "result": {"displayWidth": 1080, "displayHeight": 1920}
+                            }),
+                            "getDisplays" => json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "result": [
+                                    {"id": 0, "width": 1080, "height": 1920},
+                                    {"id": 5, "width": 720, "height": 1280}
+                                ]
+                            }),
+                            "injectInputEvent" => {
+                                json!({"jsonrpc": "2.0", "id": 1, "result": true})
+                            }
+                            "performActions" => match reply_mode {
+                                MockPerformReply::Ok(b) => {
+                                    json!({"jsonrpc": "2.0", "id": 1, "result": b})
+                                }
+                                MockPerformReply::MethodNotFound => json!({
+                                    "jsonrpc": "2.0", "id": 1,
+                                    "error": {"code": -32601, "message": "Method not found"}
+                                }),
+                            },
+                            other => panic!("unexpected RPC method: {other}"),
+                        };
+                        let resp = serde_json::to_vec(&resp_val).unwrap();
+                        write_http_ok(&mut sock, &resp).await;
+                    }
+                });
+            }
+        });
+        let client = adbutils::AdbClient::new("127.0.0.1", port, Some(Duration::from_secs(5)));
+        let dev = Device::connect(client.device("mock"), DEFAULT_SERVER_PORT)
+            .await
+            .unwrap();
+        (dev, calls, task)
+    }
+
+    fn expected_pinch_actions(w: i64, h: i64) -> Value {
+        json!([
+            {
+                "type": "pointer",
+                "id": "finger1",
+                "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0, "x": (w as f64 * 0.25) as i64, "y": (h as f64 * 0.5) as i64},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerMove", "duration": 5, "x": (w as f64 * 0.5) as i64, "y": (h as f64 * 0.5) as i64},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            },
+            {
+                "type": "pointer",
+                "id": "finger2",
+                "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0, "x": (w as f64 * 0.75) as i64, "y": (h as f64 * 0.5) as i64},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pointerMove", "duration": 5, "x": (w as f64 * 0.5) as i64, "y": (h as f64 * 0.5) as i64},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            },
+        ])
+    }
+
+    #[tokio::test]
+    async fn perform_actions_supports_trajectories_w3c_and_displays() {
+        let (d, calls, task) = spawn_mock_touch_device(MockPerformReply::Ok(true)).await;
+        let gestures = vec![
+            vec![(0.25, 0.5), (0.5, 0.5)],
+            vec![(0.75, 0.5), (0.5, 0.5)],
+        ];
+        assert!(d.touch().perform_actions(json!(gestures)).await.unwrap());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &("performActions".into(), json!([expected_pinch_actions(1080, 1920)]))
+        );
+
+        let d5 = d.display(5).unwrap();
+        let expected_d5 = json!([expected_pinch_actions(720, 1280), 5]);
+        assert!(d5.perform_multi_pointer_gesture(&gestures).await.unwrap());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &("performActions".into(), expected_d5.clone())
+        );
+        assert!(d5
+            .touch()
+            .perform_multi_pointer_gesture(&gestures)
+            .await
+            .unwrap());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &("performActions".into(), expected_d5)
+        );
+
+        let actions = json!([{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": {"pointerType": "touch"},
+            "actions": [
+                {"type": "pointerMove", "duration": 0, "x": 0.5, "y": 0.5},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "duration": 100, "x": 200, "y": 300},
+                {"type": "pointerUp", "button": 0},
+            ],
+        }]);
+        let expected_w3c = json!([{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": {"pointerType": "touch"},
+            "actions": [
+                {"type": "pointerMove", "duration": 0, "x": 540, "y": 960},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "duration": 100, "x": 200, "y": 300},
+                {"type": "pointerUp", "button": 0},
+            ],
+        }]);
+        assert!(d.touch().perform_actions(actions.clone()).await.unwrap());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &("performActions".into(), json!([expected_w3c]))
+        );
+        assert!(d
+            .touch()
+            .perform_actions(json!({"actions": actions}))
+            .await
+            .unwrap());
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            &("performActions".into(), json!([{"actions": expected_w3c}]))
+        );
+
+        // Unequal trajectory lengths pad shorter pointers with pause steps.
+        let padded = vec![vec![(10.0, 20.0), (30.0, 40.0)], vec![(50.0, 60.0)]];
+        assert!(d.perform_multi_pointer_gesture(&padded).await.unwrap());
+        let last_params = calls.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(
+            last_params[0][1]["actions"][2],
+            json!({"type": "pause", "duration": 5})
+        );
+
+        // Legacy touch down/move/up stays on injectInputEvent.
+        calls.lock().unwrap().clear();
+        d.touch()
+            .down(10.0, 20.0)
+            .await
+            .unwrap()
+            .move_to(15.0, 25.0)
+            .await
+            .unwrap()
+            .up(20.0, 30.0)
+            .await
+            .unwrap();
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("injectInputEvent".into(), json!([0, 10, 20, 0])),
+                ("injectInputEvent".into(), json!([2, 15, 25, 0])),
+                ("injectInputEvent".into(), json!([1, 20, 30, 0])),
+            ]
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn perform_actions_propagates_false_and_hints_on_old_apk() {
+        let (d_false, _, t1) = spawn_mock_touch_device(MockPerformReply::Ok(false)).await;
+        assert!(!d_false
+            .touch()
+            .perform_actions(json!([[[10, 20]], [[30, 40]]]))
+            .await
+            .unwrap());
+        t1.abort();
+
+        let (d_old, _, t2) = spawn_mock_touch_device(MockPerformReply::MethodNotFound).await;
+        let err = d_old
+            .touch()
+            .perform_actions(json!([[[10, 20]], [[30, 40]]]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::RpcUnknown { .. }), "got: {err}");
+        assert!(
+            err.to_string().contains("performActions is not supported"),
+            "unexpected message: {err}"
+        );
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn perform_actions_rejects_invalid_inputs_before_rpc() {
+        let (d, calls, task) = spawn_mock_touch_device(MockPerformReply::Ok(true)).await;
+        let invalid = vec![
+            Value::Null,
+            json!([]),
+            json!([[[0.5, 0.5]]]),
+            json!([[], [[0.5, 0.5]]]),
+            json!([[[0.5, 0.5]], []]),
+            json!([[[0.5, 0.5, 0.5]], [[0.5, 0.5]]]),
+            json!([{"type": "pointer"}]),
+            json!([{"type": "pointer", "actions": ["pointerDown"]}]),
+            json!({"actions": []}),
+            json!({}),
+            json!([{"type": "pointer", "actions": [{"type": "pointerMove", "x": -1, "y": 5}]}]),
+        ];
+        for bad in invalid {
+            let err = d.touch().perform_actions(bad.clone()).await.unwrap_err();
+            assert!(
+                matches!(err, Error::RpcInvalid(_)),
+                "expected RpcInvalid for {bad}, got: {err}"
+            );
+        }
+        assert!(matches!(
+            d.perform_multi_pointer_gesture(&[vec![(f64::NAN, 10.0)], vec![(20.0, 30.0)]])
+                .await,
+            Err(Error::RpcInvalid(_))
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        task.abort();
     }
 }

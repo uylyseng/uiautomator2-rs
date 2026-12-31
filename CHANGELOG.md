@@ -2,15 +2,16 @@
 
 ## Unreleased
 
-Ports `openatx/uiautomator2` `3.15.1–3.16.0` updates and upgrades bundled
-`assets/u2.apk` from `0.5.8` to `0.5.11`:
+Ports `openatx/uiautomator2` `3.15.1–3.17.0` updates and upgrades bundled
+`assets/u2.apk` from `0.5.8` to `0.5.12`:
 
-- **Bundled server (`assets/u2.apk` `0.5.11`):**
-  - Updated `assets/u2.apk` to release `u2-0.5.11` (SHA-256 verified) and bumped
-    `server::U2_APK_VERSION` to `"0.5.11"` (includes Android 17
-    `createWindowContext()` fallback / `getDisplayDensity` fix from `0.5.9`, and
+- **Bundled server (`assets/u2.apk` `0.5.12`):**
+  - Updated `assets/u2.apk` to release `u2-0.5.12` (SHA-256 verified) and bumped
+    `server::U2_APK_VERSION` to `"0.5.12"` (includes Android 17
+    `createWindowContext()` fallback / `getDisplayDensity` fix from `0.5.9`,
     topmost-first window dump order with `window-type` and `window-layer`
-    attributes from `0.5.11`).
+    attributes from `0.5.11`, and multi-touch W3C `performActions` support
+    across displays from `0.5.12`).
 - **APK push retry & fallback (`server`, `u2` CLI):**
   - Added `FALLBACK_REMOTE_APK` (`/data/local/tmp/u2dir/u2.apk`) and `parent_dir`
     helper.
@@ -56,6 +57,29 @@ Ports `openatx/uiautomator2` `3.15.1–3.16.0` updates and upgrades bundled
   - `Device::long_press` / `long_press_code` reject secondary displays instead
     of injecting into global focus.
   - Updated stale `u2.jar` / AdbKeyboard APK references in `README.md`.
+- **Secondary-display `child_by_*` guard & string child handles (`selector`, `uiobject`):**
+  - Ports `openatx/uiautomator2` `3.16.1` (`#1292`): added
+    `Selector::display_id_value`, guarded `UiObject::child_by_text`,
+    `child_by_description`, and `child_by_instance` to return
+    `Error::RpcInvalid("child_by_* only supports the default display")` before
+    dispatching any RPC when the parent selector, child selector, or
+    `Device::display_id()` targets a secondary display.
+  - Added mock-adb unit tests verifying pre-RPC rejection and opaque string
+    child handles across `click`, `long_click`, `swipe_direction`, `screenshot`,
+    `gesture`, and `drag_to` on display 0.
+- **Multi-touch W3C actions across displays (`device`):**
+  - Ports `openatx/uiautomator2` `3.17.0` (`#1291`): added
+    `Device::perform_actions`, `Device::perform_multi_pointer_gesture`,
+    `Touch::perform_actions`, and `Touch::perform_multi_pointer_gesture`
+    dispatching `performActions` with optional `display_id`.
+  - Accepts W3C actions arrays, `{"actions": [...]}` objects, and pointer
+    trajectory arrays; resolves fractional coordinates (`< 1.0`) against the
+    target display size (cached once per call), validates inputs before RPC
+    dispatch, pads shorter trajectories with `pause` steps, and appends an
+    upgrade hint (`u2 init`) on `-32601` / `Method not found`.
+  - Added mock-adb unit tests covering default and secondary displays, all input
+    formats, `false` propagation, `-32601` hint, invalid inputs, and legacy
+    `injectInputEvent` touch calls.
 
 ## 0.2.0
 

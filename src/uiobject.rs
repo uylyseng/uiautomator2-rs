@@ -27,6 +27,43 @@ impl SelectorRef {
             SelectorRef::Raw(v) => v.clone(),
         }
     }
+
+    /// The explicit integer `displayId` on this selector, if any.
+    /// Legacy `childBy*` RPCs return an opaque string handle bound to the
+    /// default display, so string selectors return `None`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn display_id(&self) -> Option<i64> {
+        match self {
+            SelectorRef::Built(s) => s.display_id_value(),
+            SelectorRef::Raw(Value::Object(m)) => m.get("displayId").and_then(Value::as_i64),
+            SelectorRef::Raw(_) => None,
+        }
+    }
+
+    /// True when this selector specifies a non-zero (or unexpected truthy)
+    /// `displayId`. Legacy opaque string handles always return `false`.
+    fn has_secondary_display_id(&self) -> bool {
+        match self {
+            SelectorRef::Built(s) => s.display_id_value().is_some_and(|id| id != 0),
+            SelectorRef::Raw(Value::Object(m)) => {
+                m.get("displayId").is_some_and(is_secondary_display_value)
+            }
+            SelectorRef::Raw(_) => false,
+        }
+    }
+}
+
+fn is_secondary_display_value(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(n) => n
+            .as_i64()
+            .map_or_else(|| n.as_f64().is_some_and(|f| f != 0.0), |i| i != 0),
+        Value::Bool(true) => true,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
 }
 
 /// A selector bound to a device. Cheap to clone.
@@ -275,14 +312,28 @@ impl UiObject {
         }
     }
 
+    /// Reject `child_by_*` before it can scroll or act on the wrong display.
+    fn check_child_display(&self, child: &Selector) -> Result<()> {
+        let parent_secondary = self.selector.has_secondary_display_id();
+        let child_secondary = child.display_id_value().is_some_and(|id| id != 0);
+        if parent_secondary || child_secondary || self.device.display_id() != 0 {
+            return Err(Error::RpcInvalid(
+                "child_by_* only supports the default display".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Find a child by exact text, searching within `child` (`childByText`).
     /// `allow_scroll_search` enables scrolling to find it.
+    /// Rejected on secondary displays (matches `openatx/uiautomator2` `3.16.1` / `#1292`).
     pub async fn child_by_text(
         &self,
         txt: &str,
         child: Selector,
         allow_scroll_search: Option<bool>,
     ) -> Result<UiObject> {
+        self.check_child_display(&child)?;
         let mut extra = vec![child.to_value(), json!(txt)];
         if let Some(a) = allow_scroll_search {
             extra.push(json!(a));
@@ -292,12 +343,14 @@ impl UiObject {
     }
 
     /// Find a child by exact content-description (`childByDescription`).
+    /// Rejected on secondary displays (matches `openatx/uiautomator2` `3.16.1` / `#1292`).
     pub async fn child_by_description(
         &self,
         txt: &str,
         child: Selector,
         allow_scroll_search: Option<bool>,
     ) -> Result<UiObject> {
+        self.check_child_display(&child)?;
         let mut extra = vec![child.to_value(), json!(txt)];
         if let Some(a) = allow_scroll_search {
             extra.push(json!(a));
@@ -307,7 +360,9 @@ impl UiObject {
     }
 
     /// Find the `inst`-th child matching `child` (`childByInstance`).
+    /// Rejected on secondary displays (matches `openatx/uiautomator2` `3.16.1` / `#1292`).
     pub async fn child_by_instance(&self, inst: i64, child: Selector) -> Result<UiObject> {
+        self.check_child_display(&child)?;
         let v = self
             .rpc("childByInstance", vec![child.to_value(), json!(inst)])
             .await?;
@@ -849,5 +904,392 @@ mod tests {
         assert_eq!(resolve_negative_index(-3, 3).unwrap(), 0);
         assert!(resolve_negative_index(-4, 3).is_err());
         assert!(resolve_negative_index(-1, 0).is_err());
+    }
+
+    #[test]
+    fn selector_ref_display_id_handles_string_and_raw_objects() {
+        let built_none = SelectorRef::Built(Selector::new());
+        assert_eq!(built_none.display_id(), None);
+        assert!(!built_none.has_secondary_display_id());
+
+        let built_zero = SelectorRef::Built(Selector::new().display_id(0));
+        assert_eq!(built_zero.display_id(), Some(0));
+        assert!(!built_zero.has_secondary_display_id());
+
+        let built_five = SelectorRef::Built(Selector::new().display_id(5));
+        assert_eq!(built_five.display_id(), Some(5));
+        assert!(built_five.has_secondary_display_id());
+
+        let raw_str = SelectorRef::Raw(json!("ui-object-0"));
+        assert_eq!(raw_str.display_id(), None);
+        assert!(!raw_str.has_secondary_display_id());
+
+        let raw_missing = SelectorRef::Raw(json!({"text": "OK"}));
+        assert_eq!(raw_missing.display_id(), None);
+        assert!(!raw_missing.has_secondary_display_id());
+
+        let raw_zero = SelectorRef::Raw(json!({"displayId": 0}));
+        assert_eq!(raw_zero.display_id(), Some(0));
+        assert!(!raw_zero.has_secondary_display_id());
+
+        let raw_five = SelectorRef::Raw(json!({"displayId": 5}));
+        assert_eq!(raw_five.display_id(), Some(5));
+        assert!(raw_five.has_secondary_display_id());
+
+        for falsy in [json!(null), json!(false), json!(0.0), json!("")] {
+            let r = SelectorRef::Raw(json!({ "displayId": falsy }));
+            assert!(!r.has_secondary_display_id(), "expected falsy for {falsy}");
+        }
+        for truthy in [json!(true), json!(1.5), json!("5")] {
+            let r = SelectorRef::Raw(json!({ "displayId": truthy }));
+            assert!(r.has_secondary_display_id(), "expected truthy for {truthy}");
+        }
+    }
+
+    async fn read_adb_cmd(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 4];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from_str_radix(std::str::from_utf8(&hdr).unwrap(), 16).unwrap();
+        let mut buf = vec![0u8; len];
+        sock.read_exact(&mut buf).await.unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().unwrap();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let path = parts.next().unwrap().to_string();
+        let content_len = lines
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_len {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        (method, path, body)
+    }
+
+    async fn write_http_ok(sock: &mut tokio::net::TcpStream, body: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(body).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+
+    fn tiny_jpeg_base64() -> String {
+        use base64::Engine;
+        let img = image::RgbImage::from_pixel(1080, 1920, image::Rgb([10, 20, 30]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(cursor.into_inner())
+    }
+
+    /// Spawn a minimal mock adb server implementing `STAT` (matching `U2_APK`)
+    /// and a fake `u2.apk` HTTP/JSON-RPC endpoint recording all RPC calls.
+    async fn spawn_mock_device() -> (
+        Device,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_srv = calls.clone();
+        let screenshot_b64 = tiny_jpeg_base64();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_srv.clone();
+                let screenshot_b64 = screenshot_b64.clone();
+                tokio::spawn(async move {
+                    let cmd = read_adb_cmd(&mut sock).await;
+                    if cmd == "host:version" {
+                        sock.write_all(b"OKAY00040029").await.unwrap();
+                        return;
+                    }
+                    if !cmd.starts_with("host:tport:serial:") {
+                        return;
+                    }
+                    sock.write_all(b"OKAY").await.unwrap();
+                    sock.write_all(&1u64.to_le_bytes()).await.unwrap();
+                    let sub = read_adb_cmd(&mut sock).await;
+                    if sub == "sync:" {
+                        sock.write_all(b"OKAY").await.unwrap();
+                        let mut tag = [0u8; 4];
+                        sock.read_exact(&mut tag).await.unwrap();
+                        assert_eq!(&tag, b"STAT");
+                        let mut len_buf = [0u8; 4];
+                        sock.read_exact(&mut len_buf).await.unwrap();
+                        let path_len = u32::from_le_bytes(len_buf) as usize;
+                        let mut path_buf = vec![0u8; path_len];
+                        sock.read_exact(&mut path_buf).await.unwrap();
+                        let mut reply = Vec::with_capacity(16);
+                        reply.extend_from_slice(b"STAT");
+                        reply.extend_from_slice(&0o100644u32.to_le_bytes());
+                        reply
+                            .extend_from_slice(&(crate::server::U2_APK.len() as u32).to_le_bytes());
+                        reply.extend_from_slice(&1u32.to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                        return;
+                    }
+                    if !sub.starts_with("tcp:") {
+                        return;
+                    }
+                    sock.write_all(b"OKAY").await.unwrap();
+                    let (http_method, http_path, body) = read_http_request(&mut sock).await;
+                    if http_method == "GET" && http_path == "/ping" {
+                        write_http_ok(&mut sock, b"pong").await;
+                        return;
+                    }
+                    if http_method == "POST" && http_path == "/jsonrpc/0" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        let method = req["method"].as_str().unwrap().to_string();
+                        let params = req["params"].clone();
+                        calls.lock().unwrap().push((method.clone(), params.clone()));
+                        let result = match method.as_str() {
+                            "childByText" => json!("ui-object-text"),
+                            "childByDescription" => json!("ui-object-desc"),
+                            "childByInstance" => json!("ui-object-inst"),
+                            "exist" | "waitForExists" | "click" | "swipe" | "gesture"
+                            | "dragTo" => json!(true),
+                            "deviceInfo" => json!({"displayWidth": 1080, "displayHeight": 1920}),
+                            "takeScreenshot" => json!(screenshot_b64),
+                            "objInfo" => {
+                                let bounds = match params[0].as_str() {
+                                    Some("ui-object-desc") => {
+                                        json!({"left": 100, "top": 1300, "right": 500, "bottom": 1500})
+                                    }
+                                    _ => {
+                                        json!({"left": 80, "top": 300, "right": 1000, "bottom": 420})
+                                    }
+                                };
+                                json!({"bounds": bounds, "visibleBounds": bounds})
+                            }
+                            other => panic!("unexpected RPC method: {other}"),
+                        };
+                        let resp = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": result,
+                        }))
+                        .unwrap();
+                        write_http_ok(&mut sock, &resp).await;
+                    }
+                });
+            }
+        });
+        let client = adbutils::AdbClient::new("127.0.0.1", port, Some(Duration::from_secs(5)));
+        let adb_dev = client.device("mock");
+        let dev = Device::connect(adb_dev, crate::proto::DEFAULT_SERVER_PORT)
+            .await
+            .unwrap();
+        (dev, calls, task)
+    }
+
+    #[tokio::test]
+    async fn child_handle_rejects_secondary_display_before_rpc() {
+        let (d, calls, server_task) = spawn_mock_device().await;
+        let d5 = d.display(5).unwrap();
+        let parents = [
+            d.find(Selector::new().text("Secondary").display_id(5)),
+            d5.find(Selector::new().text("Secondary")),
+            d5.find(
+                Selector::new()
+                    .resource_id("android:id/content")
+                    .display_id(0),
+            ),
+        ];
+        for parent in &parents {
+            for err in [
+                parent
+                    .child_by_text("Settings", Selector::new(), None)
+                    .await,
+                parent
+                    .child_by_description("pinch image", Selector::new(), None)
+                    .await,
+                parent.child_by_instance(0, Selector::new()).await,
+            ] {
+                let err = err.err().expect("expected secondary-display error");
+                assert!(matches!(err, Error::RpcInvalid(_)), "got: {err}");
+                assert!(
+                    err.to_string().contains("default display"),
+                    "unexpected message: {err}"
+                );
+            }
+        }
+        let parent = d.find(Selector::new().resource_id("android:id/content"));
+        for err in [
+            parent
+                .child_by_text("Settings", Selector::new().display_id(5), None)
+                .await,
+            parent
+                .child_by_description("pinch image", Selector::new().display_id(5), None)
+                .await,
+            parent
+                .child_by_instance(0, Selector::new().display_id(5))
+                .await,
+        ] {
+            let err = err.err().expect("expected secondary-display error");
+            assert!(matches!(err, Error::RpcInvalid(_)), "got: {err}");
+            assert!(
+                err.to_string().contains("default display"),
+                "unexpected message: {err}"
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty(), "no RPC should be sent");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_child_string_handles_work_across_display_aware_actions() {
+        let (d, calls, server_task) = spawn_mock_device().await;
+        let parent = d.find(Selector::new().resource_id("android:id/content"));
+        let cases = [
+            (
+                parent
+                    .child_by_text(
+                        "Settings",
+                        Selector::new().class_name("android.widget.TextView"),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                "ui-object-text",
+                (80, 300, 1000, 420),
+            ),
+            (
+                parent
+                    .child_by_description(
+                        "pinch image",
+                        Selector::new().class_name("android.widget.ImageView"),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                "ui-object-desc",
+                (100, 1300, 500, 1500),
+            ),
+            (
+                parent
+                    .child_by_instance(0, Selector::new().class_name("android.widget.TextView"))
+                    .await
+                    .unwrap(),
+                "ui-object-inst",
+                (80, 300, 1000, 420),
+            ),
+        ];
+
+        for (child, handle, expected_bounds) in cases {
+            assert_eq!(child.sel(), json!(handle));
+            assert_eq!(child.selector.display_id(), None);
+            assert!(!child.selector.has_secondary_display_id());
+            assert!(child.exists().await.unwrap());
+            assert_eq!(child.bounds().await.unwrap(), expected_bounds);
+            assert_eq!(child.child(Selector::new().text("x")).sel(), json!(handle));
+            assert_eq!(
+                child.sibling(Selector::new().text("x")).sel(),
+                json!(handle)
+            );
+            assert!(matches!(
+                child.get(0).await,
+                Err(Error::UiObjectNotFound(_))
+            ));
+
+            let (lx, ly, rx, ry) = expected_bounds;
+            let (cx, cy) = ((lx + rx) / 2, (ly + ry) / 2);
+
+            calls.lock().unwrap().clear();
+            child.click(Some(0.0)).await.unwrap();
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &("click".to_string(), json!([cx, cy]))
+            );
+
+            calls.lock().unwrap().clear();
+            child.long_click(0.4, Some(0.0)).await.unwrap();
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &("click".to_string(), json!([cx, cy, 400]))
+            );
+
+            calls.lock().unwrap().clear();
+            child
+                .swipe_direction(Direction::Up, Some(15))
+                .await
+                .unwrap();
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &("swipe".to_string(), json!([cx, cy, cx, ly, 15]))
+            );
+
+            calls.lock().unwrap().clear();
+            let cropped = child.screenshot().await.unwrap();
+            assert_eq!(cropped.dimensions(), ((rx - lx) as u32, (ry - ly) as u32));
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &("takeScreenshot".to_string(), json!([1, 80]))
+            );
+
+            calls.lock().unwrap().clear();
+            child
+                .gesture((0.5, 0.5), (0.6, 0.6), (0.4, 0.4), (0.3, 0.3), 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &(
+                    "gesture".to_string(),
+                    json!([
+                        handle,
+                        {"x": 540, "y": 960},
+                        {"x": 648, "y": 1152},
+                        {"x": 432, "y": 768},
+                        {"x": 324, "y": 576},
+                        20,
+                    ]),
+                )
+            );
+
+            calls.lock().unwrap().clear();
+            child.drag_to(540, 960, 0.01).await.unwrap();
+            assert_eq!(
+                calls.lock().unwrap().last().unwrap(),
+                &("dragTo".to_string(), json!([handle, 540, 960, 2]))
+            );
+        }
+        server_task.abort();
     }
 }

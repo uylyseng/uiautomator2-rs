@@ -40,7 +40,10 @@ async fn main() -> uiautomator2::Result<()> {
   `VirtualDisplayOptions`, and `VIRTUAL_DISPLAY_FLAG_*` constants.
 - **Device** (`device`): `deviceInfo`, `window_size`, `click`/`double_click`/
   `long_click`/`swipe`/`swipe_points`/`drag`/`press`/`keyevent`, `touch()`
-  (`down`/`move_to`/`move_steps`/`up`/`sleep`/`ok`, per-display interpolation),
+  (`down`/`move_to`/`move_steps`/`up`/`sleep`/`ok`, per-display interpolation,
+  `perform_actions`/`perform_multi_pointer_gesture`),
+  `perform_actions`/`perform_multi_pointer_gesture` (W3C pointer actions across
+  displays),
   `screenshot` (base64 JPEG + lossless `GET /screenshot/0` + adb fallback),
   `dump_hierarchy` (topmost-first windows with `window-type`/`window-layer`),
   `screen_on/off`, orientation/freeze, clipboard, notifications, `app_*` (via
@@ -75,8 +78,8 @@ and `e2e` (device tests). Enable everything with `--all-features`.
 
 ## Assets
 
-The unified `u2.apk` (v0.5.11, matching `openatx/uiautomator2` `3.16.0` /
-tag `u2-0.5.11`) is vendored under `assets/` and embedded once via
+The unified `u2.apk` (v0.5.12, matching `openatx/uiautomator2` `3.17.0` /
+tag `u2-0.5.12`) is vendored under `assets/` and embedded once via
 `include_bytes!` for both the JSON-RPC server (`server`) and the bundled
 `com.github.uiautomator2/.AdbKeyboard` IME (`input`). Set `U2_APK_PATH` at
 runtime to override the default on-device path (`/data/local/tmp/u2.apk`).

@@ -17,10 +17,10 @@ use tokio::sync::Mutex;
 use crate::errors::{Error, Result};
 use crate::jsonrpc;
 
-/// Bundled `u2.apk` version (matches `openatx/uiautomator2` release tag `u2-0.5.11`).
-pub const U2_APK_VERSION: &str = "0.5.11";
+/// Bundled `u2.apk` version (matches `openatx/uiautomator2` release tag `u2-0.5.12`).
+pub const U2_APK_VERSION: &str = "0.5.12";
 
-/// Embedded unified uiautomator2 server + AdbKeyboard APK (`u2.apk` v0.5.11).
+/// Embedded unified uiautomator2 server + AdbKeyboard APK (`u2.apk` v0.5.12).
 pub(crate) static U2_APK: &[u8] = include_bytes!("../assets/u2.apk");
 
 /// Default device path for `u2.apk` (overridable via `U2_APK_PATH`).

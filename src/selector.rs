@@ -204,6 +204,11 @@ impl Selector {
     pub fn has_display_id(&self) -> bool {
         self.fields.contains_key("displayId")
     }
+
+    /// Return the configured `displayId` value if set to an integer.
+    pub fn display_id_value(&self) -> Option<i64> {
+        self.fields.get("displayId").and_then(Value::as_i64)
+    }
 }
 
 #[cfg(test)]
@@ -243,9 +248,22 @@ mod tests {
     fn display_id_keeps_mask_unchanged() {
         let sel = Selector::new().text("Login").display_id(5);
         assert!(sel.has_display_id());
+        assert_eq!(sel.display_id_value(), Some(5));
         let v = sel.to_value();
         assert_eq!(v["displayId"], json!(5));
         assert_eq!(v["mask"], json!(0x01));
+    }
+
+    #[test]
+    fn display_id_value_handles_missing_zero_nonzero_and_non_int() {
+        assert_eq!(Selector::new().display_id_value(), None);
+        assert_eq!(Selector::new().display_id(0).display_id_value(), Some(0));
+        assert_eq!(Selector::new().display_id(5).display_id_value(), Some(5));
+
+        let mut raw = Selector::new();
+        raw.fields.insert("displayId".to_string(), json!("5"));
+        assert!(raw.has_display_id());
+        assert_eq!(raw.display_id_value(), None);
     }
 
     #[test]
